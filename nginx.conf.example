@@ -1,0 +1,32 @@
+# 公网 IP 服务器 Nginx 反向代理配置模板（通过 Tailscale 转发至本机 Mac 的 <TAILSCALE_IP>:8765）
+# 使用前请把下方所有 <TAILSCALE_IP> 替换为你的 Mac 在 Tailscale 网络中的实际 IP
+# 将此文件放到公网服务器的 /etc/nginx/conf.d/short_video_studio.conf 后执行 nginx -t && nginx -s reload
+
+server {
+    listen 80;
+    # 如已绑定域名，替换为你的域名并建议用 certbot --nginx 开启 HTTPS
+    server_name _;
+
+    # 支持上传头像、服装参考图、音频、视频素材
+    client_max_body_size 500M;
+
+    location / {
+        proxy_pass http://<TAILSCALE_IP>:8765;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+
+        # 必须关闭缓冲，保证 Antigravity 实时日志流 (SSE) 与视频拖动 (Range) 丝滑无卡顿
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_request_buffering off;
+
+        # 避免长耗时操作或 SSE 长连接被 Nginx 断开
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}

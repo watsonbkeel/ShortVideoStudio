@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 运行时产物与日志
+*.log
+studio.out.log
+studio.err.log
+_studio/
+*.pid
+
+# 本地配置与密钥（切勿提交）
+.env
+.env.*
+studio_config.json
+weiyun_profile/
+*secret*.json
+*credential*.json
+
+# macOS / 编辑器
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,1685 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>短视频工作台 · Short Video Studio</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            brand: { 50: '#eef2ff', 100: '#e0e7ff', 500: '#4f46e5', 600: '#3730a3', 700: '#312e81' }
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; background: #f8fafc; color: #0f172a; }
+    [v-cloak] { display: none; }
+    .scrollbar-thin::-webkit-scrollbar { width: 6px; height: 6px; }
+    .scrollbar-thin::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
+    .aspect-9-16 { aspect-ratio: 9 / 16; }
+  </style>
+</head>
+<body class="antialiased">
+<div id="app" v-cloak>
+  <!-- Toast Notification -->
+  <div v-if="toast.show" class="fixed top-5 right-5 z-50 px-4 py-3 rounded-xl shadow-lg text-sm font-medium flex items-center gap-2 transition-all"
+       :class="toast.type === 'error' ? 'bg-rose-600 text-white' : 'bg-slate-900 text-white'">
+    <span>{{ toast.message }}</span>
+  </div>
+
+  <!-- LOGIN GATE -->
+  <div v-if="!authenticated" class="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-50 via-indigo-50/40 to-slate-100 p-4">
+    <div class="w-full max-w-sm bg-white rounded-2xl shadow-xl border border-slate-200/80 p-8">
+      <div class="flex items-center gap-3 mb-6">
+        <div class="w-11 h-11 rounded-xl bg-brand-600 text-white flex items-center justify-center text-xl font-bold shadow-md">▶</div>
+        <div>
+          <h1 class="text-xl font-bold text-slate-900">短视频工作台</h1>
+          <p class="text-xs text-slate-500">Short Video Studio · Antigravity Neon High</p>
+        </div>
+      </div>
+      <form @submit.prevent="login" class="space-y-4">
+        <div>
+          <label class="block text-sm font-medium text-slate-700 mb-1.5">访问密码</label>
+          <input v-model="loginPassword" type="password" autofocus placeholder="请输入工作台密码..."
+                 class="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:border-brand-500 focus:ring-2 focus:ring-brand-100 outline-none text-sm" />
+        </div>
+        <p v-if="loginError" class="text-xs text-rose-600">{{ loginError }}</p>
+        <button type="submit" :disabled="loginLoading"
+                class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-semibold text-sm shadow-sm transition disabled:opacity-50">
+          {{ loginLoading ? '验证中...' : '进入工作台' }}
+        </button>
+      </form>
+      <p class="mt-5 text-[11px] text-center text-slate-400">Nginx → Tailscale 私有内网安全转发 · 7天免重复登录</p>
+    </div>
+  </div>
+
+  <!-- MAIN SHELL -->
+  <div v-else class="min-h-screen flex flex-col lg:flex-row">
+    <!-- Left Sidebar (3 clean nav items only) -->
+    <aside class="w-full lg:w-60 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col shrink-0">
+      <div class="p-4 flex items-center justify-between lg:justify-start gap-3 border-b border-slate-100">
+        <div class="flex items-center gap-2.5 cursor-pointer" @click="goHome">
+          <div class="w-9 h-9 rounded-xl bg-brand-600 text-white flex items-center justify-center font-bold shadow-sm">▶</div>
+          <div>
+            <div class="font-bold text-slate-900 text-base leading-tight">短视频工作台</div>
+            <div class="text-[11px] text-slate-400">Neon High · Skill 驱动</div>
+          </div>
+        </div>
+        <button @click="logout" class="lg:hidden text-xs text-slate-500 hover:text-rose-600">退出</button>
+      </div>
+
+      <nav class="p-3 flex lg:flex-col gap-1.5 overflow-x-auto">
+        <button @click="switchNav('projects')"
+                class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-medium transition whitespace-nowrap"
+                :class="nav === 'projects' ? 'bg-brand-50 text-brand-700' : 'text-slate-600 hover:bg-slate-100'">
+          <span>🎬</span><span>视频项目</span>
+        </button>
+        <button @click="switchNav('assets')"
+                class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-medium transition whitespace-nowrap"
+                :class="nav === 'assets' ? 'bg-brand-50 text-brand-700' : 'text-slate-600 hover:bg-slate-100'">
+          <span>👤</span><span>头像与服装库</span>
+        </button>
+        <button @click="switchNav('settings')"
+                class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-medium transition whitespace-nowrap"
+                :class="nav === 'settings' ? 'bg-brand-50 text-brand-700' : 'text-slate-600 hover:bg-slate-100'">
+          <span>⚙️</span><span>模型与云存储配置</span>
+        </button>
+      </nav>
+
+      <div class="hidden lg:block mt-auto p-3 space-y-2 border-t border-slate-100">
+        <div class="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-100 text-xs text-emerald-700 flex items-center justify-between">
+          <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-500"></span>Tailscale 在线</span>
+          <span class="font-mono text-[11px]">{{ settings.tailscale_ip }}</span>
+        </div>
+        <button @click="switchNav('settings')"
+                class="w-full px-3 py-2 rounded-xl text-xs flex items-center justify-between border transition"
+                :class="settings.cos?.configured ? 'bg-emerald-50 border-emerald-100 text-emerald-700' : 'bg-amber-50 border-amber-200 text-amber-800'">
+          <span class="flex items-center gap-1.5">
+            <span class="w-2 h-2 rounded-full" :class="settings.cos?.configured ? 'bg-emerald-500' : 'bg-amber-500'"></span>
+            {{ settings.cos?.configured ? '腾讯云 COS 已配置' : '腾讯云 COS 待配置' }}
+          </span>
+          <span>›</span>
+        </button>
+        <button @click="logout" class="w-full text-center text-xs text-slate-400 hover:text-rose-600 py-1">退出登录</button>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <main class="flex-1 min-w-0 flex flex-col">
+
+      <!-- ==================== VIEW 1: PROJECT DASHBOARD ==================== -->
+      <div v-if="nav === 'projects' && !currentProject" class="p-5 lg:p-8 max-w-6xl w-full mx-auto">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+          <div>
+            <h2 class="text-2xl font-bold text-slate-900">全部视频项目</h2>
+            <p class="text-sm text-slate-500 mt-0.5">每个视频对应一个独立本机文件夹 · 目录：{{ settings.workspace_root }}</p>
+          </div>
+          <div class="flex items-center gap-2.5">
+            <input v-model="searchQuery" type="text" placeholder="搜索视频项目..."
+                   class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-sm outline-none focus:border-brand-500 w-48 sm:w-56" />
+            <button @click="openNewDrawer"
+                    class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold shadow-sm whitespace-nowrap">
+              + 新建视频项目
+            </button>
+          </div>
+        </div>
+
+        <div v-if="filteredProjects.length === 0" class="bg-white rounded-2xl border border-dashed border-slate-300 p-12 text-center text-slate-500">
+          暂无视频项目，点击右上角「+ 新建视频项目」开始创作。
+        </div>
+
+        <div class="grid grid-cols-1 gap-4">
+          <div v-for="p in filteredProjects" :key="p.id"
+               @click="openProject(p.id)"
+               class="bg-white rounded-2xl border border-slate-200/80 p-4 hover:shadow-md hover:border-brand-200 transition cursor-pointer flex flex-col sm:flex-row gap-4 items-start sm:items-center">
+            <!-- 9:16 Cover -->
+            <div class="w-20 h-32 rounded-xl bg-slate-100 overflow-hidden shrink-0 border border-slate-200 flex items-center justify-center">
+              <img v-if="p.cover_url" :src="p.cover_url" class="w-full h-full object-cover" />
+              <span v-else class="text-2xl text-slate-300">🎬</span>
+            </div>
+            <!-- Info -->
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center gap-2.5 flex-wrap">
+                <h3 class="text-lg font-bold text-slate-900 truncate">{{ p.title }}</h3>
+                <span class="px-2.5 py-0.5 rounded-full text-xs font-medium" :class="stageBadgeClass(p.stage)">
+                  {{ stageLabel(p.stage) }}
+                </span>
+                <span v-if="p.job && p.job.status === 'running'" class="px-2.5 py-0.5 rounded-full text-xs font-medium bg-indigo-100 text-indigo-700 animate-pulse">
+                  ⚡ {{ p.job.action }}中...
+                </span>
+              </div>
+              <p class="text-xs text-slate-500 mt-1.5 font-mono truncate">📁 {{ p.id }}</p>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 mt-2">
+                <span>🖼 分镜图：<b>{{ p.frame_count }}</b> 张</span>
+                <span>🎞 视频分段：<b>{{ p.segment_count }}</b> 段</span>
+                <span>🎬 完整成片：<b>{{ p.has_final ? '已合成' : '未合成' }}</b></span>
+                <span>🎨 封面：<b>{{ p.cover_count || 0 }}</b> 张</span>
+                <span>📣 三平台文案：<b>{{ p.has_publish_copy ? '已备齐' : '未生成' }}</b></span>
+                <span>🕒 更新：{{ formatTime(p.updated_at) }}</span>
+              </div>
+              <p v-if="p.script_preview" class="text-xs text-slate-400 mt-2 line-clamp-1">{{ p.script_preview }}</p>
+            </div>
+            <!-- Quick Actions -->
+            <div class="flex sm:flex-col items-end gap-2 shrink-0 w-full sm:w-auto justify-end" @click.stop>
+              <button v-if="p.cos && p.cos.url"
+                      @click="copyText(p.cos.url, '已复制腾讯云 COS 下载直链')"
+                      class="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-medium">
+                ☁️ 复制 COS 直链
+              </button>
+              <button v-else-if="p.weiyun && p.weiyun.share_url"
+                      @click="copyWeiyun(p.weiyun)"
+                      class="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-medium">
+                ☁️ 复制微云链接 (码:{{ p.weiyun.extract_code || 'chen' }})
+              </button>
+              <div class="flex items-center gap-2">
+                <button @click="openProject(p.id)" class="px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium">
+                  打开工作台
+                </button>
+                <button @click="deleteProject(p)" class="px-2.5 py-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 text-xs">
+                  删除
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== VIEW 2: PROJECT WORKSPACE (5-STEP GATED FLOW) ==================== -->
+      <div v-if="nav === 'projects' && currentProject" class="flex-1 flex flex-col min-h-0">
+        <!-- Sticky Top Header + 5-Step Stepper -->
+        <header class="bg-white border-b border-slate-200 px-5 py-3.5 sticky top-0 z-20">
+          <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+            <div class="flex items-center gap-3 min-w-0">
+              <button @click="closeProject" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-600">
+                ← 返回项目列表
+              </button>
+              <div class="min-w-0">
+                <h2 class="text-base font-bold text-slate-900 truncate">{{ currentProject.title }}</h2>
+                <div class="text-[11px] text-slate-400 font-mono truncate">{{ currentProject.folder_path }}</div>
+              </div>
+            </div>
+            <div class="flex items-center gap-2">
+              <span v-if="currentProject.job && currentProject.job.status === 'running'"
+                    class="px-3 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-medium flex items-center gap-2">
+                <span class="w-2 h-2 rounded-full bg-indigo-600 animate-ping"></span>
+                {{ currentProject.job.action }}...
+                <button @click="cancelCurrentJob" class="ml-1 text-rose-600 hover:underline font-semibold">停止</button>
+              </span>
+              <button @click="refreshCurrentProject" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs text-slate-600">
+                🔄 刷新
+              </button>
+            </div>
+          </div>
+
+          <!-- 5-Step Gate Stepper -->
+          <div class="flex items-center gap-1.5 overflow-x-auto pb-1">
+            <button v-for="st in steps" :key="st.key" @click="activeTab = st.key"
+                    class="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition whitespace-nowrap border"
+                    :class="activeTab === st.key
+                      ? 'bg-brand-600 text-white border-brand-600 shadow-sm'
+                      : isStepDone(st.key)
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'">
+              <span>{{ st.num }}</span>
+              <span>{{ st.label }}</span>
+              <span v-if="isStepDone(st.key) && activeTab !== st.key">✓</span>
+            </button>
+          </div>
+
+          <!-- Global Live Progress Bar -->
+          <div v-if="isRunning" class="mt-2.5 p-2.5 rounded-xl bg-indigo-50/90 border border-indigo-200 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div class="flex items-center gap-2 font-semibold text-indigo-900">
+                <span class="w-2 h-2 rounded-full bg-indigo-600 animate-ping"></span>
+                <span>{{ currentProject.job.action }}</span>
+                <span v-if="jobProgress && jobProgress.label" class="font-normal text-indigo-700">· {{ jobProgress.label }}</span>
+              </div>
+              <div class="flex items-center gap-3 text-[11px] font-mono text-indigo-700">
+                <span v-if="jobProgress && jobProgress.total > 0" class="font-bold">
+                  {{ jobProgress.done }}/{{ jobProgress.total }} ({{ jobProgress.percent }}%)
+                </span>
+                <span>已用时 {{ formatDuration(elapsedSec) }}</span>
+              </div>
+            </div>
+            <div class="w-full h-2 rounded-full bg-indigo-100 overflow-hidden">
+              <div v-if="jobProgress && jobProgress.total > 0"
+                   class="h-full bg-gradient-to-r from-brand-500 to-emerald-500 transition-all duration-500 rounded-full"
+                   :style="{ width: Math.max(4, jobProgress.percent) + '%' }"></div>
+              <div v-else class="h-full w-1/3 bg-brand-500 rounded-full animate-pulse"></div>
+            </div>
+          </div>
+        </header>
+
+        <!-- Workspace Body -->
+        <div class="flex-1 p-5 max-w-7xl w-full mx-auto space-y-5">
+
+          <!-- STEP 1: PLAN REVIEW -->
+          <section v-if="activeTab === 'plan'" class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            <div class="lg:col-span-2 bg-white rounded-2xl border border-slate-200 p-5">
+              <div class="flex items-center justify-between mb-3">
+                <h3 class="font-bold text-slate-900">📋 分镜策划与最低成本分段方案</h3>
+                <button @click="triggerPlan('')" :disabled="isRunning"
+                        class="px-3 py-1.5 rounded-lg bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-semibold disabled:opacity-50">
+                  ✨ {{ currentProject.plan_md ? '重新生成方案' : '立即生成分镜方案' }}
+                </button>
+              </div>
+              <div v-if="currentProject.plan_md" class="bg-slate-50 rounded-xl p-4 border border-slate-200 max-h-[540px] overflow-y-auto scrollbar-thin">
+                <pre class="whitespace-pre-wrap text-xs leading-relaxed text-slate-800 font-sans">{{ currentProject.plan_md }}</pre>
+              </div>
+              <div v-else class="p-10 text-center text-slate-400 text-sm border border-dashed border-slate-200 rounded-xl">
+                尚未生成分镜方案，点击右上角按钮启动 Antigravity (Neon High) 生成方案。
+              </div>
+            </div>
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col gap-4 h-fit">
+              <!-- Video Plan / Mode Selector -->
+              <div class="space-y-2.5">
+                <div class="flex items-center justify-between">
+                  <h3 class="font-bold text-slate-900">🎯 选择本片出片方案</h3>
+                  <span class="text-[11px] font-semibold px-2 py-0.5 rounded-full"
+                        :class="planChoiceMode === 'full_ai' ? 'bg-slate-900 text-white' : 'bg-emerald-100 text-emerald-700'">
+                    {{ planChoiceMode === 'full_ai' ? '💎 全片 AI 模式' : '⚡ 仅真人口播·极省混合' }}
+                  </span>
+                </div>
+
+                <!-- Parsed options from plan_md (e.g. 方案 A / B / C) -->
+                <div v-if="currentProject.plan_options && currentProject.plan_options.length > 0" class="space-y-2">
+                  <div v-for="opt in currentProject.plan_options" :key="opt.key"
+                       @click="selectPlanOption(opt)"
+                       class="p-3 rounded-xl border-2 cursor-pointer transition space-y-1"
+                       :class="selectedPlanOption === opt.key ? 'border-brand-600 bg-brand-50/50 shadow-sm' : 'border-slate-200 hover:border-brand-300 bg-slate-50/50'">
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="w-4 h-4 rounded-full border flex items-center justify-center shrink-0 text-[10px]"
+                              :class="selectedPlanOption === opt.key ? 'border-brand-600 bg-brand-600 text-white' : 'border-slate-300 bg-white'">
+                          <span v-if="selectedPlanOption === opt.key">✓</span>
+                        </span>
+                        <span class="text-xs font-bold text-slate-900 leading-snug">{{ opt.title }}</span>
+                      </div>
+                      <span v-if="opt.cost_label" class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold shrink-0">
+                        {{ opt.cost_label }}
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-1.5 pl-5">
+                      <span class="text-[10px] px-1.5 py-0.5 rounded font-medium"
+                            :class="opt.video_mode === 'hybrid_720p' ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-200 text-slate-700'">
+                        {{ opt.mode_label }}
+                      </span>
+                    </div>
+                    <p v-if="opt.summary" class="text-[11px] text-slate-500 pl-5 line-clamp-2">{{ opt.summary }}</p>
+                  </div>
+                </div>
+
+                <!-- Always-available explicit 2-way production mode toggle -->
+                <div class="pt-1">
+                  <div class="text-[11px] font-semibold text-slate-500 mb-1.5">出片方式（可随时切换，后续步骤自动联动）：</div>
+                  <div class="grid grid-cols-2 gap-2">
+                    <button @click="setVideoMode('full_ai')"
+                            class="p-2.5 rounded-xl border-2 text-left transition"
+                            :class="planChoiceMode === 'full_ai' ? 'border-slate-900 bg-slate-900 text-white shadow-sm' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'">
+                      <div class="text-xs font-bold">💎 全片视频模型出</div>
+                      <div class="text-[10px] mt-0.5" :class="planChoiceMode === 'full_ai' ? 'text-slate-300' : 'text-slate-400'">全片 AI 动态运镜 + 配音</div>
+                    </button>
+                    <button @click="setVideoMode('hybrid_720p')"
+                            class="p-2.5 rounded-xl border-2 text-left transition"
+                            :class="planChoiceMode === 'hybrid_720p' ? 'border-brand-600 bg-brand-600 text-white shadow-sm' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'">
+                      <div class="text-xs font-bold">⚡ 仅出真人露脸口播</div>
+                      <div class="text-[10px] mt-0.5" :class="planChoiceMode === 'hybrid_720p' ? 'text-indigo-100' : 'text-slate-400'">其余画面走 720P 免费动效</div>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <hr class="border-slate-100" />
+
+              <h3 class="font-bold text-slate-900">✍️ 方案把关与修改意见</h3>
+              <textarea v-model="planFeedback" rows="4" placeholder="例如：把视频拆分为2段30秒降低成本；讲师露脸再减少一些；开头加一个悬念..."
+                        class="w-full p-3 rounded-xl border border-slate-200 text-sm outline-none focus:border-brand-500"></textarea>
+              <button @click="triggerPlan(planFeedback)" :disabled="isRunning || !planFeedback.trim()"
+                      class="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold disabled:opacity-40">
+                按修改意见重写方案
+              </button>
+              <hr class="border-slate-100" />
+              <button @click="confirmPlanAndMakeAnchor" :disabled="isRunning || !currentProject.plan_md"
+                      class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-sm disabled:opacity-40">
+                ✅ 确认所选方案 → 生成首帧锚点图 (01)
+              </button>
+            </div>
+          </section>
+
+          <!-- STEP 2: ANCHOR FRAME (01) REVIEW -->
+          <section v-if="activeTab === 'anchor'" class="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 flex flex-col items-center">
+              <h3 class="font-bold text-slate-900 self-start mb-3">🎯 首帧讲师锚点图（锁五官 + 换装 + 场景）</h3>
+              <div v-if="anchorFrame" class="w-full max-w-xs aspect-9-16 rounded-2xl overflow-hidden border border-slate-200 shadow-sm bg-slate-100">
+                <img :src="anchorFrame.url" class="w-full h-full object-cover" />
+              </div>
+              <div v-else class="w-full max-w-xs aspect-9-16 rounded-2xl border border-dashed border-slate-300 flex flex-col items-center justify-center text-slate-400 text-sm p-6 text-center">
+                尚未生成首帧锚点图，点击右侧按钮先出第 01 帧确认形象与穿搭。
+              </div>
+            </div>
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+              <h3 class="font-bold text-slate-900">👕 确认形象与穿搭</h3>
+              <p class="text-xs text-slate-500 leading-relaxed">
+                请重点检查：五官还原度、头肩比例、本次所选服装是否自然、顶部横幅与白板文字是否有错字。确认后再批量出齐全部每 2 秒分镜图，避免返工。
+              </p>
+              <textarea v-model="anchorFeedback" rows="4" placeholder="如不满意，输入修改意见，例如：把衣服换成深墨绿衬衫、背景白板字放大一点、头肩比例略微调小..."
+                        class="w-full p-3 rounded-xl border border-slate-200 text-sm outline-none focus:border-brand-500"></textarea>
+              <div class="flex gap-2.5">
+                <button @click="triggerAnchor(anchorFeedback)" :disabled="isRunning"
+                        class="flex-1 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold disabled:opacity-40">
+                  {{ anchorFrame ? '🔄 按意见重出首帧' : '✨ 生成首帧锚点图' }}
+                </button>
+                <button @click="confirmAnchorAndBatch" :disabled="isRunning || !anchorFrame"
+                        class="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold shadow-sm disabled:opacity-40">
+                  ✅ 确认首帧 → 批量生图
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <!-- STEP 3: STORYBOARD GRID + SINGLE / BATCH REFINEMENT DRAWER -->
+          <section v-if="activeTab === 'storyboard'" class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <!-- Left 8 or 12 cols: Grid Wall -->
+            <div :class="(selectedFrame || batchRefineMode) ? 'lg:col-span-8' : 'lg:col-span-12'" class="bg-white rounded-2xl border border-slate-200 p-5">
+              <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <div>
+                  <h3 class="font-bold text-slate-900">
+                    🖼 每 2 秒分镜预览墙（已完成 {{ currentProject.frames.length }}<span v-if="currentProject.expected_frames"> / {{ currentProject.expected_frames }}</span> 帧）
+                  </h3>
+                  <p class="text-xs text-slate-500">
+                    {{ batchRefineMode ? '批量修改模式：点击下方任意多张分镜图加入右侧队列，分别为每张写修改意见后一次并发重绘' : '单张精修模式：点击任意图片在右侧精修/回滚；如需同时改多张，请切换「批量修改」' }}
+                  </p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <!-- Single vs Batch Mode Switcher -->
+                  <div class="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5 text-xs">
+                    <button @click="setStoryboardEditMode(false)"
+                            class="px-2.5 py-1.5 rounded-lg font-semibold transition"
+                            :class="!batchRefineMode ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-800'">
+                      🎛 单张修改
+                    </button>
+                    <button @click="setStoryboardEditMode(true)"
+                            class="px-2.5 py-1.5 rounded-lg font-semibold transition flex items-center gap-1"
+                            :class="batchRefineMode ? 'bg-brand-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'">
+                      <span>📝 批量修改</span>
+                      <span v-if="batchRefineQueue.length > 0" class="px-1.5 py-0.2 rounded-full text-[10px]"
+                            :class="batchRefineMode ? 'bg-white/20 text-white' : 'bg-brand-100 text-brand-700'">
+                        {{ batchRefineQueue.length }}
+                      </span>
+                    </button>
+                  </div>
+
+                  <button @click="triggerStoryboardBatch" :disabled="isRunning"
+                          class="px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 disabled:opacity-40">
+                    ⚡ 补全/批量生图
+                  </button>
+                  <button @click="confirmStoryboardAndGenVideos" :disabled="isRunning || currentProject.frames.length === 0"
+                          class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm disabled:opacity-40">
+                    ✅ 确认 {{ currentProject.frames.length }} 帧 · {{ planChoiceMode === 'full_ai' ? '启动全片 AI 视频生成' : '进入极省混合出片' }}
+                  </button>
+                </div>
+              </div>
+
+              <!-- Live Storyboard Generation / Batch Refine Progress Card -->
+              <div v-if="isRunning && (currentProject.job.action.includes('分镜') || currentProject.job.action.includes('精修'))"
+                   class="mb-4 p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span class="font-bold text-indigo-900">
+                    ⏳ {{ jobProgress?.label || (currentProject.job.action + '中...') }}
+                  </span>
+                  <span class="font-mono text-indigo-700 font-bold">
+                    <template v-if="jobProgress && jobProgress.total > 0">{{ jobProgress.done }} / {{ jobProgress.total }} 张（{{ jobProgress.percent }}%）· </template>
+                    已用时 {{ formatDuration(elapsedSec) }}
+                  </span>
+                </div>
+                <div class="w-full h-2.5 rounded-full bg-indigo-100 overflow-hidden">
+                  <div v-if="jobProgress && jobProgress.total > 0"
+                       class="h-full bg-gradient-to-r from-brand-500 to-emerald-500 transition-all duration-500 rounded-full"
+                       :style="{ width: Math.max(4, jobProgress.percent) + '%' }"></div>
+                  <div v-else class="h-full w-1/3 bg-brand-500 rounded-full animate-pulse"></div>
+                </div>
+                <p class="text-[11px] text-indigo-700/80">每完成一张新分镜图，下方预览墙会自动实时刷新，无需手动刷新页面。</p>
+              </div>
+
+              <!-- Live Hybrid 720P Savings Banner -->
+              <div v-if="currentProject.hybrid" class="mb-4 p-3 rounded-xl bg-gradient-to-r from-indigo-50 to-emerald-50 border border-indigo-200/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div class="flex flex-wrap items-center gap-3 text-slate-700">
+                  <span class="font-bold text-indigo-800">⚡ 当前出片模式：{{ planChoiceMode === 'full_ai' ? '全片 AI 直出' : '极省混合 720P' }}</span>
+                  <span>🗣 真人口播 <b>{{ currentProject.hybrid.talking_frames }}</b> 帧（约 <b>{{ currentProject.hybrid.packed_talking_sec }}s</b> · <code>{{ currentProject.hybrid.recommended_model }}</code> · 预计 <b class="text-emerald-700">¥{{ currentProject.hybrid.estimated_ai_cost }}</b>）</span>
+                  <span>+ 🎞 720P 代码动效 <b>{{ currentProject.hybrid.motion_frames }}</b> 帧（约 {{ currentProject.hybrid.total_motion_sec }}s · <b class="text-emerald-700">¥0.00</b>）</span>
+                </div>
+                <span class="text-[11px] text-slate-500">点击每张图右下角标签可随时切换「口播 / 动效」</span>
+              </div>
+
+              <div v-if="currentProject.frames.length === 0" class="p-12 text-center text-slate-400 text-sm border border-dashed border-slate-200 rounded-xl">
+                暂无分镜图，请先完成首帧锚点确认并点击批量生图。
+              </div>
+
+              <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                <div v-for="fr in currentProject.frames" :key="fr.filename"
+                     @click="onFrameCardClick(fr)"
+                     class="group rounded-xl overflow-hidden border-2 transition cursor-pointer bg-slate-50"
+                     :class="isFrameHighlighted(fr) ? 'border-brand-600 ring-2 ring-brand-200 shadow-md' : 'border-slate-200 hover:border-brand-300'">
+                  <div class="relative aspect-9-16 bg-slate-100">
+                    <img :src="fr.url" loading="lazy" class="w-full h-full object-cover" />
+                    <span class="absolute top-1.5 left-1.5 px-2 py-0.5 rounded-md bg-slate-900/75 text-white text-[10px] font-mono">
+                      {{ String(fr.index).padStart(2,'0') }} · {{ fr.time_label }}
+                    </span>
+                    <template v-if="batchRefineMode">
+                      <span class="absolute top-1.5 right-1.5 px-2 py-0.5 rounded-md text-[10px] font-bold shadow-sm"
+                            :class="getBatchItem(fr.filename)
+                              ? ((getBatchItem(fr.filename).feedback || '').trim() ? 'bg-emerald-600 text-white' : 'bg-brand-600 text-white')
+                              : 'bg-white/90 text-slate-600 border border-slate-300'">
+                        {{ getBatchItem(fr.filename) ? ((getBatchItem(fr.filename).feedback || '').trim() ? '✍️ 已填意见' : '✓ 已加入') : '+ 选改' }}
+                      </span>
+                    </template>
+                    <span v-else-if="fr.history && fr.history.length > 0"
+                          class="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md bg-amber-500 text-white text-[10px] font-semibold">
+                      V{{ fr.history.length + 1 }}
+                    </span>
+                  </div>
+                  <div class="px-2 py-1.5 flex items-center justify-between gap-1">
+                    <span class="text-[11px] text-slate-600 truncate font-mono">{{ fr.filename }}</span>
+                    <button @click.stop="toggleFrameMode(fr)"
+                            class="px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 transition border"
+                            :class="fr.mode === 'talking' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'">
+                      {{ fr.mode === 'talking' ? '🗣口播' : '🎞动效' }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right 4 cols (A): Single-Frame Refinement Drawer -->
+            <div v-if="!batchRefineMode && selectedFrame" class="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-4 sticky top-28 space-y-3.5 shadow-sm">
+              <div class="flex items-center justify-between">
+                <h4 class="font-bold text-slate-900 text-sm">🎛 单帧精修（第 {{ String(selectedFrame.index).padStart(2,'0') }} 帧 · {{ selectedFrame.time_label }}）</h4>
+                <button @click="selectedFrame = null" class="text-slate-400 hover:text-slate-700 text-sm">✕</button>
+              </div>
+              <div class="w-48 mx-auto aspect-9-16 rounded-xl overflow-hidden border border-slate-200 bg-slate-100">
+                <img :src="selectedFrame.url" class="w-full h-full object-cover" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">修改意见</label>
+                <textarea v-model="frameFeedback" rows="3" placeholder="例如：把牌子改成孙中山故居；给左下角学生人脸打马赛克；保持背影不露脸..."
+                          class="w-full p-2.5 rounded-xl border border-slate-200 text-xs outline-none focus:border-brand-500"></textarea>
+              </div>
+              <!-- Quick Prompt Chips -->
+              <div class="flex flex-wrap gap-1.5">
+                <button @click="appendFrameHint('给画面中未成年学生的脸部打上清晰马赛克，绝对不露正脸')"
+                        class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-[11px] text-slate-700">🎭 人脸马赛克</button>
+                <button @click="appendFrameHint('修正电脑屏幕方向，保持屏幕正面朝向学生，侧后45度过肩视角')"
+                        class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-[11px] text-slate-700">💻 修电脑反屏</button>
+                <button @click="appendFrameHint('去掉画面底部多余字幕文字，仅保留干净背景，绝不出现私信字样')"
+                        class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-[11px] text-slate-700">🧹 清除多余字</button>
+              </div>
+              <!-- Optional anchor override -->
+              <div class="flex items-center gap-2 text-xs">
+                <span class="text-slate-500 shrink-0">参考底图：</span>
+                <select v-model="frameRefOverride" class="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 text-xs bg-white">
+                  <option value="">默认使用当前帧本身</option>
+                  <option v-for="fr in currentProject.frames" :key="fr.filename" :value="fr.filename">
+                    对齐第 {{ String(fr.index).padStart(2,'0') }} 帧 ({{ fr.filename }})
+                  </option>
+                </select>
+              </div>
+              <div class="space-y-2">
+                <button @click="refineSelectedFrame(false)" :disabled="isRunning || !frameFeedback.trim()"
+                        class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-sm disabled:opacity-40">
+                  🔄 立即重绘这一张（约 25 秒 · 自动备份旧版）
+                </button>
+                <button @click="addCurrentFrameToBatch"
+                        class="w-full py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold">
+                  ➕ 先加入批量修改队列（攒多张一起改）
+                </button>
+              </div>
+
+              <!-- Version History & Rollback -->
+              <div v-if="selectedFrame.history && selectedFrame.history.length > 0" class="pt-2 border-t border-slate-100">
+                <div class="text-xs font-semibold text-slate-700 mb-2">🕘 历史版本（点击回滚）</div>
+                <div class="flex gap-2 overflow-x-auto pb-1">
+                  <div v-for="(h, idx) in selectedFrame.history" :key="h.filename"
+                       class="w-16 shrink-0 text-center">
+                    <img :src="h.url" class="w-16 aspect-9-16 object-cover rounded-lg border border-slate-200 mb-1" />
+                    <button @click="rollbackFrame(selectedFrame.filename, h.filename)"
+                            class="text-[10px] text-brand-600 hover:underline font-medium">回滚 V{{ idx + 1 }}</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right 4 cols (B): Batch Multi-Frame Refinement Drawer -->
+            <div v-if="batchRefineMode" class="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-4 sticky top-28 space-y-3 shadow-sm max-h-[82vh] flex flex-col">
+              <div class="flex items-center justify-between border-b border-slate-100 pb-2.5">
+                <div>
+                  <h4 class="font-bold text-slate-900 text-sm">📝 批量指定修改（已选 {{ batchRefineQueue.length }} 张）</h4>
+                  <p class="text-[11px] text-slate-500">点左侧任意分镜图添加，每张可写不同修改意见</p>
+                </div>
+                <button v-if="batchRefineQueue.length > 0" @click="batchRefineQueue = []" class="text-[11px] text-rose-600 hover:underline shrink-0">清空</button>
+              </div>
+
+              <!-- Optional common instruction applied to all queued frames -->
+              <div v-if="batchRefineQueue.length > 1" class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <div class="text-[11px] font-semibold text-slate-600">公共修改意见（可选 · 一键追加到已选全部帧）</div>
+                <div class="flex gap-1.5">
+                  <input v-model="batchCommonHint" placeholder="如：去掉底部多余字幕、调亮整体色调..."
+                         class="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-brand-500" />
+                  <button @click="applyCommonBatchHint" :disabled="!batchCommonHint.trim()"
+                          class="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-[11px] font-semibold disabled:opacity-40 shrink-0">追加全部</button>
+                </div>
+              </div>
+
+              <div v-if="batchRefineQueue.length === 0" class="p-8 text-center text-slate-400 text-xs border border-dashed border-slate-200 rounded-xl">
+                请点击左侧任意需要修改的分镜图片，它们会依次出现在这里，支持同时提交多张 4 并发重绘。
+              </div>
+
+              <div v-else class="flex-1 overflow-y-auto space-y-3 pr-1 scrollbar-thin">
+                <div v-for="item in batchRefineQueue" :key="item.filename"
+                     class="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2">
+                  <div class="flex items-center gap-2.5">
+                    <img :src="item.url" class="w-10 h-16 rounded-lg object-cover border border-slate-200 shrink-0" />
+                    <div class="flex-1 min-w-0">
+                      <div class="flex items-center justify-between gap-1">
+                        <span class="text-xs font-bold text-slate-900">第 {{ String(item.index).padStart(2,'0') }} 帧 · {{ item.time_label }}</span>
+                        <button @click="removeBatchItem(item.filename)" class="text-slate-400 hover:text-rose-600 text-xs">✕</button>
+                      </div>
+                      <div class="text-[10px] font-mono text-slate-400 truncate">{{ item.filename }}</div>
+                      <select v-model="item.ref_override" class="mt-1 w-full px-1.5 py-1 rounded border border-slate-200 bg-white text-[10px]">
+                        <option value="">参考底图：当前帧本身</option>
+                        <option v-for="fr in currentProject.frames" :key="fr.filename" :value="fr.filename">
+                          对齐第 {{ String(fr.index).padStart(2,'0') }} 帧 ({{ fr.filename }})
+                        </option>
+                      </select>
+                    </div>
+                  </div>
+                  <textarea v-model="item.feedback" rows="2" placeholder="输入这张图的具体修改意见..."
+                            class="w-full p-2 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-brand-500"></textarea>
+                  <div class="flex flex-wrap gap-1">
+                    <button @click="appendBatchItemHint(item, '给画面中未成年学生的脸部打上清晰马赛克，绝对不露正脸')"
+                            class="px-2 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[10px] text-slate-600">🎭 马赛克</button>
+                    <button @click="appendBatchItemHint(item, '修正电脑屏幕方向，保持屏幕正面朝向学生，侧后45度过肩视角')"
+                            class="px-2 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[10px] text-slate-600">💻 修反屏</button>
+                    <button @click="appendBatchItemHint(item, '去掉画面底部多余字幕文字，仅保留干净背景，绝不出现私信字样')"
+                            class="px-2 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[10px] text-slate-600">🧹 清多余字</button>
+                  </div>
+                </div>
+              </div>
+
+              <button @click="submitBatchRefine" :disabled="isRunning || readyBatchCount === 0"
+                      class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-sm disabled:opacity-40 shrink-0">
+                ⚡ 批量并发修改 {{ readyBatchCount }} / {{ batchRefineQueue.length }} 张（4 并发 · 自动备份旧版）
+              </button>
+            </div>
+          </section>
+
+          <!-- STEP 4: VIDEO SEGMENTS REVIEW (HYBRID 720P MODE + FULL AI MODE) -->
+          <section v-if="activeTab === 'videos'" class="space-y-5">
+            <!-- Mode Switcher -->
+            <div class="bg-white rounded-2xl border border-slate-200 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-2">
+                <button @click="videoRenderTab = 'hybrid'"
+                        class="px-4 py-2 rounded-xl text-xs font-bold border transition"
+                        :class="videoRenderTab === 'hybrid' ? 'bg-brand-600 text-white border-brand-600 shadow-sm' : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'">
+                  ⚡ 极省混合模式 720P（口播1次出 ¥{{ currentProject.hybrid?.estimated_ai_cost || 0 }} + 代码动效 ¥0 · 导剪映）
+                </button>
+                <button @click="videoRenderTab = 'full_ai'"
+                        class="px-4 py-2 rounded-xl text-xs font-bold border transition"
+                        :class="videoRenderTab === 'full_ai' ? 'bg-slate-900 text-white border-slate-900 shadow-sm' : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'">
+                  💎 全片 AI 模式（2×30s 全自动）
+                </button>
+              </div>
+              <span class="text-[11px] text-slate-500">统一输出 <b>720×1280 @ 24fps</b>（对齐 Seedance 720P，剪映导出升 1080P 无损无缝）</span>
+            </div>
+
+            <!-- 4A: HYBRID 720P MODE PANEL -->
+            <div v-if="videoRenderTab === 'hybrid' && currentProject.hybrid" class="bg-white rounded-2xl border border-slate-200 p-5 space-y-5">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 class="font-bold text-slate-900">⚡ 极省混合时间轴（共 {{ currentProject.hybrid.blocks.length }} 段 · 统一 720P）</h3>
+                  <p class="text-xs text-slate-500">真人口播段打包 1 次无 BGM 纯干声生成（预计仅 <b>¥{{ currentProject.hybrid.estimated_ai_cost }}</b>）；其余全部由本地代码 720P 缓推/叠化免费生成</p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <select v-model="hybridMotionStyle" class="px-2.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700">
+                    <option value="smooth_push">✨ 亚像素无抖动微推 + 丝滑叠化（推荐）</option>
+                    <option value="steady_dissolve">🧊 稳态零缩放 + 纯丝滑叠化（零晃动 PPT 感）</option>
+                    <option value="gentle_slide">🌊 轻盈缓滑切页 + 丝滑淡入</option>
+                  </select>
+                  <button @click="triggerHybridRender(true)" :disabled="isRunning"
+                          class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold disabled:opacity-40">
+                    🎞 先免费生成全部 720P 动效段 (¥0)
+                  </button>
+                  <button @click="triggerHybridRender(false)" :disabled="isRunning"
+                          class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-sm disabled:opacity-40">
+                    ⚡ 生成混合包（1次口播AI + 全部720P动效）
+                  </button>
+                  <a v-if="currentProject.hybrid.jianying_zip" :href="currentProject.hybrid.jianying_zip.url"
+                     class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm">
+                    📦 下载剪映素材包 ({{ currentProject.hybrid.jianying_zip.size_mb }} MB)
+                  </a>
+                </div>
+              </div>
+
+              <!-- Visual Timeline Strip -->
+              <div class="flex flex-wrap gap-2">
+                <div v-for="b in currentProject.hybrid.blocks" :key="b.block_index"
+                     class="px-3 py-2 rounded-xl border text-xs flex flex-col gap-0.5 min-w-[140px]"
+                     :class="b.mode === 'talking' ? 'bg-indigo-50 border-indigo-200 text-indigo-900' : 'bg-slate-50 border-slate-200 text-slate-700'">
+                  <div class="font-bold flex items-center justify-between gap-2">
+                    <span>{{ b.mode === 'talking' ? '🗣' : '🎞' }} {{ String(b.block_index).padStart(2,'0') }} · {{ b.mode === 'talking' ? '真人口播' : '代码动效' }}</span>
+                    <span class="font-mono text-[11px]">{{ b.duration_sec }}s</span>
+                  </div>
+                  <div class="text-[10px] opacity-75">{{ b.start_label }}–{{ b.end_label }}（{{ b.frame_count }} 帧）</div>
+                </div>
+              </div>
+
+              <!-- Rendered Hybrid 720P Clips Grid -->
+              <div v-if="(currentProject.hybrid.clips || []).length > 0" class="space-y-3 pt-2 border-t border-slate-100">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <h4 class="text-sm font-bold text-slate-900">📂 已生成的 720P 序号片段（可直接拖进剪映，或上传自录音频后一键合并）</h4>
+                  <div class="flex items-center gap-2">
+                    <button @click="exportJianyingZip" class="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700">
+                      🔄 刷新打包剪映 ZIP
+                    </button>
+                    <button @click="mergeHybridClips" :disabled="isRunning"
+                            class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-40">
+                      🎬 合成为本地完整 720P MP4（不含微云上传）
+                    </button>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div v-for="cl in currentProject.hybrid.clips" :key="cl.rel_path"
+                       class="rounded-2xl border border-slate-200 p-3.5 bg-slate-50/50 space-y-2.5">
+                    <div class="flex items-center justify-between text-xs">
+                      <span class="font-bold text-slate-900 truncate">{{ cl.filename }}</span>
+                      <span class="text-[11px] font-mono text-slate-500 shrink-0">{{ cl.size_mb }} MB</span>
+                    </div>
+                    <div class="w-44 mx-auto aspect-9-16 rounded-xl overflow-hidden bg-black border border-slate-300">
+                      <video :src="cl.url" controls playsinline preload="metadata" class="w-full h-full object-contain"></video>
+                    </div>
+                    <div class="flex items-center justify-between gap-2 text-[11px]">
+                      <a :href="cl.url + '&download=true'" class="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-medium">下载单段</a>
+                      <label v-if="cl.filename.includes('代码动效')"
+                             class="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-semibold cursor-pointer">
+                        🎙 传自录音频合入本段
+                        <input type="file" accept="audio/*" class="hidden" @change="uploadHybridAudio($event, cl.rel_path)" />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4B: FULL AI MODE PANEL -->
+            <div v-if="videoRenderTab === 'full_ai'" class="bg-white rounded-2xl border border-slate-200 p-5">
+              <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+                <div>
+                  <h3 class="font-bold text-slate-900">🎞 分段视频审阅（贴近 30s 最低成本并发出片）</h3>
+                  <p class="text-xs text-slate-500">逐段在线播放试听发音与口型；某段不满意可单独重出或省钱补修 5 秒，满意后勾选合并</p>
+                </div>
+                <div class="flex items-center gap-2">
+                  <button @click="triggerVideos" :disabled="isRunning"
+                          class="px-3.5 py-2 rounded-xl bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-semibold disabled:opacity-40">
+                    ⚡ 并发生成视频分段
+                  </button>
+                  <button @click="mergeSelectedSegments" :disabled="isRunning || selectedSegmentPaths.length === 0"
+                          class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm disabled:opacity-40">
+                    🎬 合并已选 {{ selectedSegmentPaths.length }} 段为本地完整成片
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="currentProject.videos.segments.length === 0" class="p-12 text-center text-slate-400 text-sm border border-dashed border-slate-200 rounded-xl">
+                尚无视频分段，请确认全部 2 秒分镜图后点击「并发生成视频分段」。
+              </div>
+
+              <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                <div v-for="seg in currentProject.videos.segments" :key="seg.rel_path"
+                     class="rounded-2xl border border-slate-200 p-4 flex flex-col gap-3 bg-slate-50/50">
+                  <div class="flex items-center justify-between">
+                    <label class="flex items-center gap-2 cursor-pointer">
+                      <input type="checkbox" :value="seg.rel_path" v-model="selectedSegmentPaths" class="rounded text-brand-600" />
+                      <span class="font-bold text-sm text-slate-900">{{ seg.name }}</span>
+                    </label>
+                    <span class="text-[11px] text-slate-500 font-mono">{{ seg.size_mb }} MB</span>
+                  </div>
+                  <div class="w-48 mx-auto aspect-9-16 rounded-xl overflow-hidden bg-black border border-slate-300">
+                    <video :src="seg.url" controls playsinline preload="metadata" class="w-full h-full object-contain"></video>
+                  </div>
+                  <div v-if="currentProject.segment_notes && currentProject.segment_notes[seg.name]"
+                       class="text-[11px] bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg p-2">
+                    {{ currentProject.segment_notes[seg.name] }}
+                  </div>
+                  <!-- Per-segment refinement box -->
+                  <div class="space-y-2 pt-2 border-t border-slate-200/80">
+                    <textarea v-model="segmentFeedbacks[seg.name]" rows="2"
+                              placeholder="对本段提修改意见（如：开头3秒串词、某字发音不准、换模型重出）..."
+                              class="w-full p-2 rounded-lg border border-slate-200 bg-white text-xs outline-none focus:border-brand-500"></textarea>
+                    <div class="flex items-center gap-1.5">
+                      <select v-model="segmentModelOverrides[seg.name]" class="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-[11px]">
+                        <option value="">默认模型</option>
+                        <option v-for="(mval, mkey) in (settings.video_provider?.models || {})" :key="mkey" :value="mkey">{{ mkey }}</option>
+                      </select>
+                      <button @click="refineSegment(seg.name, 'full')" :disabled="isRunning || !(segmentFeedbacks[seg.name]||'').trim()"
+                              class="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-[11px] font-medium disabled:opacity-40">重出本段</button>
+                      <button @click="refineSegment(seg.name, 'patch')" :disabled="isRunning || !(segmentFeedbacks[seg.name]||'').trim()"
+                              class="px-2.5 py-1.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-medium disabled:opacity-40">省钱补修</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- STEP 5: FINAL MERGED VIDEO (LOCAL DOWNLOAD) & INDEPENDENT TENCENT CLOUD COS UPLOAD -->
+          <section v-if="activeTab === 'final'" class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div class="lg:col-span-5 bg-white rounded-2xl border border-slate-200 p-5 flex flex-col items-center">
+              <div class="w-full flex items-center justify-between gap-2 mb-1">
+                <h3 class="font-bold text-slate-900">🎬 本地完整成片预览</h3>
+                <span v-if="primaryFinal" class="px-2 py-0.5 rounded-full text-[10px] font-bold"
+                      :class="(primaryFinal.source_label || '').includes('混合') ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-900 text-white'">
+                  {{ primaryFinal.source_label || '🎬 本地成片' }}
+                </span>
+              </div>
+              <p class="text-[11px] text-slate-500 self-start mb-3">无论混合 720P 还是全片 AI 合成，所有版本都会自动汇总在右侧，支持任意切换播放、下载与上传。</p>
+              <div v-if="primaryFinal" class="w-full max-w-[260px] aspect-9-16 rounded-2xl overflow-hidden bg-black border border-slate-300 shadow-md">
+                <video :key="primaryFinal.url" :src="primaryFinal.url" controls playsinline class="w-full h-full object-contain"></video>
+              </div>
+              <div v-else class="w-full p-10 text-center text-slate-400 text-sm border border-dashed border-slate-200 rounded-xl">
+                尚未合成完整成片，请先在「④ 视频分段试看」合并成片。
+              </div>
+              <div v-if="primaryFinal" class="mt-4 w-full space-y-2">
+                <a :href="primaryFinal.url + '&download=true'"
+                   class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-sm flex items-center justify-center gap-1.5">
+                  ⬇️ 下载当前选中成片到本地 ({{ primaryFinal.size_mb }} MB)
+                </a>
+                <div class="text-[10px] text-center text-slate-400 font-mono truncate">{{ primaryFinal.rel_path }}</div>
+              </div>
+            </div>
+
+            <!-- Right: All Final Versions List + Independent Tencent Cloud COS Upload Card -->
+            <div class="lg:col-span-7 space-y-5">
+              <!-- Multi-version Final Videos Picker -->
+              <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 class="font-bold text-slate-900">📂 本项目全部完整成片（共 {{ currentProject.videos.finals.length }} 个）</h3>
+                    <p class="text-[11px] text-slate-500">每次按不同方案（全片 AI / 极省混合 720P）合成的成片均会保留，可逐一预览、下载或单独上传 COS</p>
+                  </div>
+                </div>
+                <div v-if="currentProject.videos.finals.length === 0" class="p-6 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-xl">
+                  暂无已合并成片，请先在第④步点击合并成片。
+                </div>
+                <div v-else class="space-y-2 max-h-72 overflow-y-auto scrollbar-thin pr-1">
+                  <div v-for="f in currentProject.videos.finals" :key="f.rel_path"
+                       class="p-3 rounded-xl border-2 transition flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                       :class="primaryFinal && primaryFinal.rel_path === f.rel_path ? 'border-brand-600 bg-brand-50/40' : 'border-slate-200 bg-slate-50/60 hover:border-slate-300'">
+                    <div class="min-w-0 flex-1 space-y-1">
+                      <div class="flex items-center gap-1.5 flex-wrap">
+                        <span class="px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0"
+                              :class="(f.source_label || '').includes('混合') ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-800 text-white'">
+                          {{ f.source_label || '🎬 成片' }}
+                        </span>
+                        <span class="text-xs font-bold text-slate-900 truncate">{{ f.filename }}</span>
+                        <span v-if="getFinalCos(f.rel_path)" class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[10px] font-semibold">☁️ 已传 COS</span>
+                      </div>
+                      <div class="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono">
+                        <span>📁 {{ f.folder }}</span>
+                        <span>{{ f.size_mb }} MB</span>
+                        <span>{{ formatTime(f.mtime) }}</span>
+                      </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button @click="selectedFinalPath = f.rel_path"
+                              class="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition"
+                              :class="primaryFinal && primaryFinal.rel_path === f.rel_path ? 'bg-brand-600 text-white border-brand-600' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'">
+                        {{ primaryFinal && primaryFinal.rel_path === f.rel_path ? '▶ 预览中' : '切换预览' }}
+                      </button>
+                      <a :href="f.url + '&download=true'"
+                         class="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold">
+                        ⬇️ 下载
+                      </a>
+                      <button @click="uploadToCos(f.rel_path)" :disabled="isRunning || !settings.cos?.configured"
+                              class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold disabled:opacity-40">
+                        ☁️ 传 COS
+                      </button>
+                      <button v-if="getFinalCos(f.rel_path)"
+                              @click="copyText(getFinalCos(f.rel_path).url, '已复制该版本 COS 链接')"
+                              class="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-semibold">
+                        复制直链
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tencent Cloud COS Archive Card -->
+              <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 class="font-bold text-slate-900">☁️ 腾讯云 COS 云端归档与直链下载（独立可选）</h3>
+                    <p class="text-[11px] text-slate-500">官方 API 直传，支持私有桶自动生成签名直链；可针对上方任意成片版本单独上传。</p>
+                  </div>
+                  <span class="px-2.5 py-1 rounded-full text-xs font-semibold shrink-0"
+                        :class="activeFinalCos?.url ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-600'">
+                    {{ activeFinalCos?.url ? '当前选中版已上传 ✓' : '待上传' }}
+                  </span>
+                </div>
+
+                <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                  <span><b class="text-slate-500">存储桶：</b><code class="font-mono text-slate-900">{{ settings.cos?.bucket || '未配置' }}</code></span>
+                  <span><b class="text-slate-500">地域：</b><code class="font-mono text-slate-900">{{ settings.cos?.region || '-' }}</code></span>
+                  <span><b class="text-slate-500">目录前缀：</b><code class="font-mono text-slate-900">{{ settings.cos?.prefix || 'short-videos' }}</code></span>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2.5">
+                  <button @click="uploadToCos(primaryFinal?.rel_path)" :disabled="isRunning || !primaryFinal || !settings.cos?.configured"
+                          class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm disabled:opacity-40">
+                    ☁️ {{ activeFinalCos?.url ? '重新上传当前选中成片到 COS' : '上传当前选中成片到腾讯云 COS' }}
+                  </button>
+                  <button @click="switchNav('settings')"
+                          class="px-3.5 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold">
+                    ⚙️ {{ settings.cos?.configured ? '修改 COS 配置 / 切换桶' : '前往配置腾讯云 COS →' }}
+                  </button>
+                </div>
+
+                <div v-if="activeFinalCos && activeFinalCos.url" class="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 space-y-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="text-sm font-bold text-emerald-800">✅ 已上传至腾讯云 COS（{{ activeFinalCos.filename }} · {{ activeFinalCos.size_mb }} MB）</div>
+                    <span class="text-[11px] text-emerald-700">
+                      {{ activeFinalCos.public_read ? '公有读永久直链' : `私有签名直链（有效期 ${activeFinalCos.sign_expire_hours || 168} 小时）` }}
+                    </span>
+                  </div>
+                  <div class="text-[11px] font-mono text-slate-500 truncate">对象路径：{{ activeFinalCos.object_key }}</div>
+                  <div class="flex items-center gap-2">
+                    <input readonly :value="activeFinalCos.url"
+                           class="flex-1 px-3 py-2 rounded-xl bg-white border border-emerald-200 text-xs font-mono text-slate-800" />
+                    <button @click="copyText(activeFinalCos.url, '已复制腾讯云 COS 下载直链')"
+                            class="px-3 py-2 rounded-xl bg-white border border-emerald-300 text-emerald-700 text-xs font-semibold hover:bg-emerald-100 shrink-0">
+                      复制链接
+                    </button>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <a :href="activeFinalCos.url" target="_blank" rel="noopener"
+                       class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold">
+                      🔗 新窗口打开 / 手机直接下载
+                    </a>
+                  </div>
+                </div>
+                <div v-else-if="!settings.cos?.configured" class="p-4 rounded-xl bg-amber-50/70 border border-amber-200 text-xs text-amber-900 space-y-2">
+                  <p>尚未填写腾讯云 COS 密钥与存储桶信息。配置后可一键极速直传并获取手机可下载的 HTTPS 直链。</p>
+                  <button @click="switchNav('settings')" class="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold">
+                    前往填写 SecretId / SecretKey / 地域 / Bucket →
+                  </button>
+                </div>
+
+                <div class="pt-3 border-t border-slate-100">
+                  <button @click="activeTab = 'publish'" class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-sm">
+                    📣 下一步：生成视频封面与三平台发布文案（小红书 / 视频号 / 抖音）→
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- STEP 6: VIDEO COVERS & 3-PLATFORM PUBLISHING (XIAOHONGSHU / WECHAT CHANNELS / DOUYIN) -->
+          <section v-if="activeTab === 'publish'" class="space-y-5">
+            <!-- 6A: Cover Studio -->
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 class="font-bold text-slate-900">🎨 爆款视频封面工坊（适配小红书 / 视频号 / 抖音 3:4 居中安全区）</h3>
+                  <p class="text-xs text-slate-500">支持无人物大字海报或自定义主钩子，并发出多版备选，不满意单张可单独提意见重绘</p>
+                </div>
+                <label class="px-3 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer">
+                  + 手动上传封面
+                  <input type="file" accept="image/*" class="hidden" @change="uploadCustomCover($event)" />
+                </label>
+              </div>
+
+              <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3.5">
+                <!-- Cover Style Reference Picker + Upload Custom Reference -->
+                <div class="space-y-2">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="text-xs font-bold text-slate-800">🖼 封面风格参考图（默认沿用爆款金字实物风，支持上传自定义参考图）</span>
+                    <label class="px-2.5 py-1 rounded-lg bg-white border border-brand-300 text-brand-700 hover:bg-brand-50 text-[11px] font-semibold cursor-pointer">
+                      + 上传自己的风格参考图
+                      <input type="file" accept="image/*" class="hidden" @change="uploadCoverStyleRef($event)" />
+                    </label>
+                  </div>
+                  <div class="flex gap-2.5 overflow-x-auto pb-1">
+                    <div v-for="ref in (assets.cover_refs || [])" :key="ref.id"
+                         @click="coverGenForm.style_ref_id = ref.id"
+                         class="w-24 shrink-0 rounded-xl border-2 p-1.5 bg-white cursor-pointer transition flex flex-col gap-1"
+                         :class="coverGenForm.style_ref_id === ref.id ? 'border-brand-600 ring-2 ring-brand-200 shadow-sm' : 'border-slate-200 hover:border-brand-300'">
+                      <div class="relative aspect-9-16 rounded-lg overflow-hidden bg-slate-100">
+                        <img :src="ref.url" class="w-full h-full object-cover" />
+                        <span v-if="coverGenForm.style_ref_id === ref.id"
+                              class="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-brand-600 text-white text-[9px] font-bold">✓ 已选</span>
+                        <span v-else-if="ref.is_default"
+                              class="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[9px] font-bold">默认</span>
+                      </div>
+                      <div class="text-[10px] font-semibold text-slate-700 truncate" :title="ref.name">{{ ref.name }}</div>
+                      <div class="flex items-center justify-between text-[9px]" @click.stop>
+                        <button v-if="!ref.is_default" @click="setDefaultAsset('cover_refs', ref.id)" class="text-brand-600 hover:underline">设默认</button>
+                        <span v-else class="text-emerald-600">默认风格</span>
+                        <button v-if="ref.id !== 'cover_ref_default'" @click="deleteCoverStyleRef(ref.id)" class="text-slate-400 hover:text-rose-600">删</button>
+                      </div>
+                    </div>
+                    <div @click="coverGenForm.style_ref_id = 'none'"
+                         class="w-24 shrink-0 rounded-xl border-2 border-dashed p-2 bg-white cursor-pointer transition flex flex-col items-center justify-center text-center gap-1"
+                         :class="coverGenForm.style_ref_id === 'none' ? 'border-brand-600 bg-brand-50/40' : 'border-slate-300 hover:border-brand-300'">
+                      <span class="text-lg">✨</span>
+                      <span class="text-[10px] font-semibold text-slate-600 leading-tight">不用参考图<br/>自由发挥</span>
+                    </div>
+                  </div>
+                </div>
+
+                <textarea v-model="coverGenForm.hook_text" rows="2"
+                          placeholder="输入封面主钩子或设计偏好（留空则自动从口播稿提炼最强痛点大字，按所选参考图风格替换文字与桌面道具）..."
+                          class="w-full p-2.5 rounded-xl border border-slate-200 bg-white text-xs outline-none focus:border-brand-500"></textarea>
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <div class="flex flex-wrap items-center gap-4 text-xs text-slate-700">
+                    <label class="flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" v-model="coverGenForm.no_person" class="rounded text-brand-600" />
+                      <span><b>无人物纯大字海报</b>（推荐，点击率更高）</span>
+                    </label>
+                    <label class="flex items-center gap-1.5">
+                      <span>一次生成：</span>
+                      <select v-model.number="coverGenForm.count" class="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs">
+                        <option :value="2">2 套对比选优（推荐·省钱）</option>
+                        <option :value="1">1 套（最省）</option>
+                        <option :value="3">3 套</option>
+                        <option :value="4">4 套</option>
+                      </select>
+                    </label>
+                  </div>
+                  <button @click="generateCovers" :disabled="isRunning"
+                          class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-sm disabled:opacity-40">
+                    ✨ 按所选风格并发生成 {{ coverGenForm.count }} 套封面
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="(currentProject.covers || []).length === 0" class="p-8 text-center text-slate-400 text-xs border border-dashed border-slate-200 rounded-xl">
+                当前项目暂无独立封面图，点击上方「✨ 并发生成备选封面」即可出图。
+              </div>
+
+              <div v-else class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
+                <div v-for="cov in currentProject.covers" :key="cov.rel_path"
+                     class="rounded-xl border-2 p-2.5 flex flex-col gap-2 transition bg-slate-50"
+                     :class="publishForm.selected_cover === cov.rel_path ? 'border-emerald-500 ring-2 ring-emerald-100 bg-emerald-50/30' : 'border-slate-200'">
+                  <div class="relative aspect-9-16 rounded-lg overflow-hidden bg-slate-100 border border-slate-200">
+                    <img :src="cov.url" class="w-full h-full object-cover" />
+                    <span v-if="publishForm.selected_cover === cov.rel_path"
+                          class="absolute top-1.5 left-1.5 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-bold">
+                      ✓ 当前主封面
+                    </span>
+                  </div>
+                  <div class="text-[11px] font-medium text-slate-700 truncate" :title="cov.filename">{{ cov.filename }}</div>
+                  <div class="flex items-center gap-1.5">
+                    <button @click="selectMainCover(cov.rel_path)"
+                            class="flex-1 py-1.5 rounded-lg text-[11px] font-semibold border transition"
+                            :class="publishForm.selected_cover === cov.rel_path ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'">
+                      {{ publishForm.selected_cover === cov.rel_path ? '已选定' : '设为主封面' }}
+                    </button>
+                    <a :href="cov.url + '&download=true'" class="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-[11px] font-medium">下载</a>
+                  </div>
+                  <button @click="openCoverRefine(cov)" class="w-full py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-medium">
+                    ✍️ 不满意？提意见重绘这张
+                  </button>
+                </div>
+              </div>
+
+              <!-- Inline Cover Refinement Box -->
+              <div v-if="refiningCover" class="p-4 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2.5">
+                <div class="flex items-center justify-between text-xs font-bold text-indigo-900">
+                  <span>🎛 单张封面精修：{{ refiningCover.filename }}</span>
+                  <button @click="refiningCover = null" class="text-slate-500 hover:text-slate-800">✕</button>
+                </div>
+                <div class="flex flex-col sm:flex-row gap-2">
+                  <input v-model="coverRefineFeedback" placeholder="输入修改意见，如：主标题放大加红金描边；底部加上“适合9-15岁零基础”..."
+                         class="flex-1 px-3 py-2 rounded-xl border border-indigo-200 bg-white text-xs outline-none focus:border-brand-500" />
+                  <button @click="submitCoverRefine" :disabled="isRunning || !coverRefineFeedback.trim()"
+                          class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold disabled:opacity-40 shrink-0">
+                    🔄 重绘这张封面
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 6B: 3-Platform Publishing Copy (Xiaohongshu / WeChat Channels / Douyin) -->
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 class="font-bold text-slate-900">📣 三平台专属发布文案（标题 / 正文 / 标签 / 置顶评论）</h3>
+                  <p class="text-xs text-slate-500">按小红书、视频号、抖音各自算法风格差异化生成，严控零限流词，支持随时手动微调并一键复制</p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button @click="generatePublishCopy" :disabled="isRunning"
+                          class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-bold shadow-sm disabled:opacity-40">
+                    ✨ 一键生成三平台爆款文案
+                  </button>
+                  <button @click="savePublishData"
+                          class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold">
+                    💾 保存当前编辑
+                  </button>
+                </div>
+              </div>
+
+              <!-- Optional extra prompt for copy -->
+              <div class="flex gap-2">
+                <input v-model="copyExtraHint" placeholder="生成文案时的补充指令（可选，如：重点强调腾讯20年产品背景、评论区关键词改为【AI】）..."
+                       class="flex-1 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs outline-none focus:bg-white focus:border-brand-500" />
+              </div>
+
+              <!-- Platform Tabs -->
+              <div class="flex items-center gap-2 border-b border-slate-200 pb-3 overflow-x-auto">
+                <button v-for="pl in platformDefs" :key="pl.key" @click="activePlatform = pl.key"
+                        class="px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-1.5 border whitespace-nowrap"
+                        :class="activePlatform === pl.key ? pl.activeClass : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'">
+                  <span>{{ pl.icon }}</span>
+                  <span>{{ pl.label }}</span>
+                  <span v-if="(publishForm.platforms[pl.key]?.title || '').trim()" class="text-[10px]">✓</span>
+                </button>
+                <button @click="copyFullPlatformPack(activePlatform)"
+                        class="ml-auto px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm whitespace-nowrap">
+                  📋 一键复制该平台完整发布包
+                </button>
+              </div>
+
+              <!-- Active Platform Editor -->
+              <div v-if="publishForm.platforms[activePlatform]" class="space-y-3.5">
+                <div>
+                  <div class="flex items-center justify-between mb-1">
+                    <label class="text-xs font-bold text-slate-700">
+                      标题（当前 {{ (publishForm.platforms[activePlatform].title || '').length }} 字）
+                    </label>
+                    <button @click="copyText(publishForm.platforms[activePlatform].title, '已复制标题')" class="text-[11px] text-brand-600 font-semibold hover:underline">复制标题</button>
+                  </div>
+                  <input v-model="publishForm.platforms[activePlatform].title"
+                         placeholder="点击上方「一键生成三平台爆款文案」或直接手动输入标题..."
+                         class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm font-medium outline-none focus:border-brand-500" />
+                </div>
+
+                <div>
+                  <div class="flex items-center justify-between mb-1">
+                    <label class="text-xs font-bold text-slate-700">正文描述</label>
+                    <button @click="copyText(publishForm.platforms[activePlatform].body, '已复制正文')" class="text-[11px] text-brand-600 font-semibold hover:underline">复制正文</button>
+                  </div>
+                  <textarea v-model="publishForm.platforms[activePlatform].body" rows="6"
+                            placeholder="平台专属正文描述..."
+                            class="w-full p-3.5 rounded-xl border border-slate-200 text-xs leading-relaxed outline-none focus:border-brand-500"></textarea>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <div>
+                    <div class="flex items-center justify-between mb-1">
+                      <label class="text-xs font-bold text-slate-700">话题标签（Tags）</label>
+                      <button @click="copyText(publishForm.platforms[activePlatform].tags, '已复制标签')" class="text-[11px] text-brand-600 font-semibold hover:underline">复制标签</button>
+                    </div>
+                    <input v-model="publishForm.platforms[activePlatform].tags"
+                           placeholder="#深圳家长 #AI素养 #少儿科创 ..."
+                           class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-brand-500" />
+                  </div>
+                  <div>
+                    <div class="flex items-center justify-between mb-1">
+                      <label class="text-xs font-bold text-slate-700">首评置顶引导（防限流无私信）</label>
+                      <button @click="copyText(publishForm.platforms[activePlatform].pinned_comment, '已复制置顶评论')" class="text-[11px] text-brand-600 font-semibold hover:underline">复制置顶评</button>
+                    </div>
+                    <input v-model="publishForm.platforms[activePlatform].pinned_comment"
+                           placeholder="评论区留【关键词】，发你参考..."
+                           class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs outline-none focus:border-brand-500" />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- LIVE ANTIGRAVITY TERMINAL LOGS -->
+          <section class="bg-slate-950 text-slate-200 rounded-2xl border border-slate-800 overflow-hidden shadow-sm">
+            <div class="px-4 py-2.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+              <div class="flex items-center gap-2 text-xs font-semibold">
+                <span class="w-2 h-2 rounded-full" :class="isRunning ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'"></span>
+                <span>
+                  <template v-if="settings.llm_orchestrator?.provider === 'custom_api'">
+                    自配大模型 ({{ settings.llm_orchestrator?.model || '未设置' }} · 推理: {{ settings.llm_orchestrator?.reasoning_effort || 'auto' }})
+                  </template>
+                  <template v-else>
+                    Antigravity ({{ currentProject.agent_model || 'gemini-4-neon-high' }}<template v-if="settings.llm_orchestrator?.agy_effort && settings.llm_orchestrator.agy_effort !== 'auto'"> · 推理: {{ settings.llm_orchestrator.agy_effort }}</template>)
+                  </template>
+                  实时执行日志
+                </span>
+                <span v-if="currentProject.conversation_id" class="text-[10px] text-slate-400 font-mono">
+                  会话 {{ currentProject.conversation_id.slice(0, 8) }}
+                </span>
+              </div>
+              <span class="text-[11px] text-slate-400">{{ isRunning ? '运行中...' : '空闲' }}</span>
+            </div>
+            <div ref="logBox" class="p-3.5 max-h-56 overflow-y-auto font-mono text-[11px] space-y-1 scrollbar-thin">
+              <div v-if="logs.length === 0" class="text-slate-500">等待任务触发...</div>
+              <div v-for="(lg, i) in logs" :key="i" class="leading-relaxed break-all">
+                <span class="text-slate-500">[{{ lg.ts || '--:--:--' }}]</span>
+                <span class="mx-1.5 font-semibold"
+                      :class="lg.level==='ERROR' ? 'text-rose-400' : lg.level==='DONE' ? 'text-emerald-400' : lg.level==='AGENT' ? 'text-sky-400' : 'text-amber-300'">
+                  [{{ lg.level }}]
+                </span>
+                <span>{{ lg.message }}</span>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- ==================== VIEW 3: ASSETS LIBRARY (AVATARS / OUTFITS / VOICES / EVIDENCE) ==================== -->
+      <div v-if="nav === 'assets'" class="p-5 lg:p-8 max-w-6xl w-full mx-auto space-y-6">
+        <div>
+          <h2 class="text-2xl font-bold text-slate-900">讲师头像、服装与素材库</h2>
+          <p class="text-sm text-slate-500 mt-0.5">不同视频可自由组合讲师头像与服装穿搭，生图首帧锚点时自动自然换装</p>
+        </div>
+
+        <!-- Avatars -->
+        <div class="bg-white rounded-2xl border border-slate-200 p-5">
+          <div class="flex items-center justify-between mb-4">
+            <h3 class="font-bold text-slate-900">👤 讲师头像库（已导入您的真实高清形象）</h3>
+            <label class="px-3.5 py-1.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold cursor-pointer">
+              + 上传新头像
+              <input type="file" accept="image/*" class="hidden" @change="uploadAssetFile($event, 'avatars')" />
+            </label>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-4">
+            <div v-for="av in assets.avatars" :key="av.id" class="rounded-xl border p-2.5 flex flex-col gap-2"
+                 :class="av.is_default ? 'border-brand-500 bg-brand-50/30' : 'border-slate-200'">
+              <img :src="av.url" class="w-full aspect-square object-cover rounded-lg" />
+              <div class="text-xs font-semibold text-slate-800 truncate">{{ av.name }}</div>
+              <div class="flex items-center justify-between text-[11px]">
+                <button v-if="!av.is_default" @click="setDefaultAsset('avatars', av.id)" class="text-brand-600 hover:underline">设为默认</button>
+                <span v-else class="text-emerald-600 font-semibold">✓ 默认</span>
+                <button @click="deleteAsset('avatars', av.id)" class="text-slate-400 hover:text-rose-600">删除</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Outfits (Text presets + Uploaded outfit images) -->
+        <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="font-bold text-slate-900">👕 服装穿搭素材库（支持文字预设 & 上传服装参考图）</h3>
+              <p class="text-xs text-slate-500">上传一件衣服图片或写一段穿搭描述，新建视频时任选一套换装</p>
+            </div>
+            <label class="px-3.5 py-1.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold cursor-pointer">
+              + 上传服装参考图
+              <input type="file" accept="image/*" class="hidden" @change="uploadAssetFile($event, 'outfits')" />
+            </label>
+          </div>
+          <!-- Add text outfit preset -->
+          <div class="flex flex-col sm:flex-row gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
+            <input v-model="newOutfitName" placeholder="穿搭名称（如：米白休闲卫衣）" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs sm:w-48" />
+            <input v-model="newOutfitDesc" placeholder="详细描述（款式、颜色、质感、领口细节）..." class="flex-1 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
+            <button @click="addTextOutfit" class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold shrink-0">+ 添加文字穿搭</button>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3.5">
+            <div v-for="o in assets.outfits" :key="o.id" class="rounded-xl border border-slate-200 p-3 flex gap-3 items-start">
+              <img v-if="o.url" :src="o.url" class="w-16 h-16 rounded-lg object-cover border border-slate-200 shrink-0" />
+              <div v-else class="w-12 h-12 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center text-xl shrink-0">👔</div>
+              <div class="flex-1 min-w-0">
+                <div class="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <span class="truncate">{{ o.name }}</span>
+                  <span class="px-1.5 py-0.5 rounded bg-slate-100 text-[10px] text-slate-500">{{ o.mode === 'image' ? '参考图' : '文字预设' }}</span>
+                </div>
+                <p class="text-[11px] text-slate-500 mt-1 line-clamp-2">{{ o.description }}</p>
+                <div class="mt-2 flex items-center justify-between text-[11px]">
+                  <button v-if="!o.is_default" @click="setDefaultAsset('outfits', o.id)" class="text-brand-600 hover:underline">设为默认</button>
+                  <span v-else class="text-emerald-600 font-semibold">✓ 默认</span>
+                  <button @click="deleteAsset('outfits', o.id)" class="text-slate-400 hover:text-rose-600">删除</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Voices & Evidence -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+            <div class="flex items-center justify-between">
+              <h3 class="font-bold text-slate-900">🎙 讲师干声音色库</h3>
+              <label class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer">
+                + 上传 MP3/WAV
+                <input type="file" accept="audio/*" class="hidden" @change="uploadAssetFile($event, 'voices')" />
+              </label>
+            </div>
+            <div v-for="v in assets.voices" :key="v.id" class="p-3 rounded-xl border border-slate-200 space-y-2">
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-semibold text-slate-800">{{ v.name }}</span>
+                <div class="flex items-center gap-2">
+                  <span v-if="v.is_default" class="text-emerald-600 font-semibold">✓ 默认</span>
+                  <button v-else @click="setDefaultAsset('voices', v.id)" class="text-brand-600 hover:underline">设默认</button>
+                  <button @click="deleteAsset('voices', v.id)" class="text-slate-400 hover:text-rose-600">删</button>
+                </div>
+              </div>
+              <audio :src="v.url" controls class="w-full h-8"></audio>
+            </div>
+          </div>
+
+          <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+            <div class="flex items-center justify-between">
+              <h3 class="font-bold text-slate-900">📄 通用证据素材库（真机图 / 打码名单）</h3>
+              <label class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer">
+                + 上传证据图
+                <input type="file" accept="image/*" class="hidden" @change="uploadAssetFile($event, 'evidence')" />
+              </label>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div v-for="ev in assets.evidence" :key="ev.id" class="rounded-xl border border-slate-200 p-2">
+                <img :src="ev.url" class="w-full h-32 object-contain bg-slate-50 rounded-lg mb-1.5" />
+                <div class="text-[11px] font-medium text-slate-700 truncate">{{ ev.name }}</div>
+                <button @click="deleteAsset('evidence', ev.id)" class="text-[10px] text-slate-400 hover:text-rose-600 mt-1">删除</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== VIEW 4: MODELS, WEIYUN QR & SECURITY SETTINGS ==================== -->
+      <div v-if="nav === 'settings'" class="p-5 lg:p-8 max-w-6xl w-full mx-auto space-y-6">
+        <div>
+          <h2 class="text-2xl font-bold text-slate-900">模型升级与腾讯云 COS 配置中心</h2>
+          <p class="text-sm text-slate-500 mt-0.5">支持切换 Antigravity / 自配大模型 API（含推理程度），配置腾讯云 COS 直传归档</p>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <!-- Model Upgrade Center -->
+          <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <h3 class="font-bold text-slate-900">🤖 大模型与计费策略配置</h3>
+
+            <!-- Orchestrator Engine: Antigravity vs Custom LLM API + Reasoning Effort -->
+            <div class="p-3.5 rounded-xl bg-indigo-50/60 border border-indigo-200 space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-xs font-bold text-indigo-950">🧠 编排大脑引擎（Google 订阅耗尽可切自配接口）</span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold"
+                      :class="settingsForm.orch_provider === 'custom_api' ? 'bg-brand-600 text-white' : 'bg-emerald-100 text-emerald-800'">
+                  {{ settingsForm.orch_provider === 'custom_api' ? '当前：自配大模型 API' : '当前：Antigravity 订阅' }}
+                </span>
+              </div>
+
+              <div class="grid grid-cols-2 gap-2">
+                <button type="button" @click="settingsForm.orch_provider = 'agy'"
+                        class="p-2.5 rounded-xl border-2 text-left transition"
+                        :class="settingsForm.orch_provider === 'agy' ? 'border-slate-900 bg-slate-900 text-white shadow-sm' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'">
+                  <div class="text-xs font-bold">🚀 Antigravity 本机订阅</div>
+                  <div class="text-[10px] mt-0.5" :class="settingsForm.orch_provider === 'agy' ? 'text-slate-300' : 'text-slate-400'">使用本机 agy 订阅额度</div>
+                </button>
+                <button type="button" @click="settingsForm.orch_provider = 'custom_api'"
+                        class="p-2.5 rounded-xl border-2 text-left transition"
+                        :class="settingsForm.orch_provider === 'custom_api' ? 'border-brand-600 bg-brand-600 text-white shadow-sm' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'">
+                  <div class="text-xs font-bold">🔌 自配大模型 API 接口</div>
+                  <div class="text-[10px] mt-0.5" :class="settingsForm.orch_provider === 'custom_api' ? 'text-indigo-100' : 'text-slate-400'">OpenAI / Anthropic 兼容</div>
+                </button>
+              </div>
+
+              <!-- Antigravity model + effort -->
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div class="sm:col-span-2">
+                  <label class="block text-[11px] text-slate-600 mb-0.5">Antigravity 默认编排模型</label>
+                  <select v-model="settingsForm.default_agent_model" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs bg-white">
+                    <option v-for="m in settings.agy_models" :key="m.id" :value="m.id">{{ m.label }} ({{ m.id }})</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-[11px] text-slate-600 mb-0.5">Antigravity 推理程度</label>
+                  <select v-model="settingsForm.orch_agy_effort" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs bg-white">
+                    <option value="auto">默认跟随模型</option>
+                    <option value="none">关闭 (none)</option>
+                    <option value="low">低 (low)</option>
+                    <option value="medium">中 (medium)</option>
+                    <option value="high">高 (high)</option>
+                    <option value="xhigh">超高 (xhigh)</option>
+                    <option value="max">极限 (max)</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- Auto fallback switch -->
+              <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input type="checkbox" v-model="settingsForm.orch_fallback_to_custom" class="rounded text-brand-600" />
+                <span>当 Antigravity / Google 订阅额度用尽或报错时，<b>自动切换</b>至下方自配大模型 API 接管</span>
+              </label>
+
+              <!-- Custom LLM API Config -->
+              <div class="p-3 rounded-xl bg-white border border-indigo-100 space-y-2.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-[11px] font-bold text-slate-800">🔌 自配大模型接口配置（OpenAI / Anthropic 协议）</span>
+                  <button type="button" @click="testCustomLLM" :disabled="testingCustomLLM"
+                          class="text-[11px] text-brand-600 font-semibold hover:underline disabled:opacity-50">
+                    {{ testingCustomLLM ? '测试中...' : '🔍 测试连通与推理参数' }}
+                  </button>
+                </div>
+                <div class="grid grid-cols-2 gap-2">
+                  <div>
+                    <label class="text-[11px] text-slate-500">接口协议</label>
+                    <select v-model="settingsForm.orch_api_format" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs">
+                      <option value="openai">OpenAI 兼容 (/chat/completions)</option>
+                      <option value="anthropic">Anthropic 兼容 (/v1/messages)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="text-[11px] text-slate-500">推理程度 (Reasoning Effort)</label>
+                    <select v-model="settingsForm.orch_reasoning_effort" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs">
+                      <option value="auto">默认（不传推理参数）</option>
+                      <option value="none">关闭 (none)</option>
+                      <option value="low">低 (low)</option>
+                      <option value="medium">中 (medium)</option>
+                      <option value="high">高 (high · 推荐)</option>
+                      <option value="xhigh">超高 (xhigh)</option>
+                      <option value="max">极限 (max)</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label class="text-[11px] text-slate-500">模型名称（如 gpt-5.2 / o3 / claude-sonnet-4-5 / deepseek-reasoner）</label>
+                    <input v-model="settingsForm.orch_model" placeholder="gpt-5.2" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono" />
+                  </div>
+                  <div>
+                    <label class="text-[11px] text-slate-500">最大输出 Tokens</label>
+                    <input v-model.number="settingsForm.orch_max_tokens" type="number" min="1024" max="131072" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono" />
+                  </div>
+                </div>
+                <div>
+                  <label class="text-[11px] text-slate-500">Base URL（如 https://aitoken.men/v1 或 https://openrouter.ai/api/v1）</label>
+                  <input v-model="settingsForm.orch_base_url" placeholder="https://api.openai.com/v1" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono" />
+                </div>
+                <div>
+                  <label class="text-[11px] text-slate-500">API Key（当前：{{ settings.llm_orchestrator?.api_key_masked || '未配置' }} · 留空保持不变）</label>
+                  <input v-model="settingsForm.orch_api_key" type="password" placeholder="输入你的 sk-... Key" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono" />
+                </div>
+                <div v-if="customLLMTestResult" class="text-[11px] p-2 rounded-lg"
+                     :class="customLLMTestResult.ok ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-rose-50 text-rose-700 border border-rose-200'">
+                  {{ customLLMTestResult.message }}
+                </div>
+              </div>
+            </div>
+
+            <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div class="text-xs font-bold text-slate-800">🎨 生图大模型配置</div>
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="text-[11px] text-slate-500">模型名称</label>
+                  <input v-model="settingsForm.image_model" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
+                </div>
+                <div>
+                  <label class="text-[11px] text-slate-500">并发上限</label>
+                  <input v-model.number="settingsForm.image_concurrency" type="number" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs" />
+                </div>
+              </div>
+              <div>
+                <label class="text-[11px] text-slate-500">Base URL</label>
+                <input v-model="settingsForm.image_base_url" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono" />
+              </div>
+              <div>
+                <label class="text-[11px] text-slate-500">API Key（当前：{{ settings.image_provider?.api_key_masked }} · 留空保持不变）</label>
+                <input v-model="settingsForm.image_api_key" type="password" placeholder="如需更换请输入新 sk-..." class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono" />
+              </div>
+            </div>
+
+            <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-bold text-slate-800">🎬 生视频大模型与 30s 省钱策略</span>
+                <button @click="testVideoModels" class="text-[11px] text-brand-600 font-semibold hover:underline">🔍 测试连通并拉取实时模型</button>
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <div>
+                  <label class="text-[11px] text-slate-500">主力按次模型（贴近30s）</label>
+                  <input v-model="settingsForm.job_model" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono" />
+                </div>
+                <div>
+                  <label class="text-[11px] text-slate-500">尾段按秒模型</label>
+                  <input v-model="settingsForm.sec_model" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono" />
+                </div>
+              </div>
+              <div>
+                <label class="text-[11px] text-slate-500">视频服务商 Base URL</label>
+                <input v-model="settingsForm.video_base_url" class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono" />
+              </div>
+              <div>
+                <label class="text-[11px] text-slate-500">API Key（当前：{{ settings.video_provider?.api_key_masked }} · 留空保持不变）</label>
+                <input v-model="settingsForm.video_api_key" type="password" placeholder="如需更换请输入新 sk-..." class="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-mono" />
+              </div>
+              <div v-if="liveVideoModels.length > 0" class="text-[11px] text-emerald-700 bg-emerald-50 p-2 rounded-lg">
+                连通成功！实时可用模型：{{ liveVideoModels.join('、') }}
+              </div>
+            </div>
+
+            <button @click="saveSettings" class="w-full py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold shadow-sm">
+              💾 保存全部模型与腾讯云 COS 配置
+            </button>
+          </div>
+
+          <!-- Tencent Cloud COS Config + Password -->
+          <div class="space-y-6">
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 class="font-bold text-slate-900">☁️ 腾讯云 COS 对象存储配置</h3>
+                  <p class="text-[11px] text-slate-500">替代微云，API 稳定直传成片，自动生成可手机下载的 HTTPS 链接</p>
+                </div>
+                <div class="flex items-center gap-3 shrink-0">
+                  <button type="button" @click="fetchCosBuckets" :disabled="loadingCosBuckets"
+                          class="text-xs text-emerald-700 font-semibold hover:underline disabled:opacity-50">
+                    {{ loadingCosBuckets ? '拉取中...' : '📂 拉取我的存储桶' }}
+                  </button>
+                  <button type="button" @click="testCosConnection" :disabled="testingCos"
+                          class="text-xs text-brand-600 font-semibold hover:underline disabled:opacity-50">
+                    {{ testingCos ? '测试中...' : '🔍 测试 COS 连通' }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="cosBuckets.length > 0" class="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-1.5">
+                <div class="text-[11px] font-bold text-emerald-800">点击下方任意存储桶，自动填入正确的 Bucket 与 Region：</div>
+                <div class="flex flex-wrap gap-1.5">
+                  <button v-for="b in cosBuckets" :key="b.bucket" type="button"
+                          @click="applyCosBucket(b)"
+                          class="px-2.5 py-1 rounded-lg text-[11px] font-mono font-semibold border transition"
+                          :class="settingsForm.cos_bucket === b.bucket ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-emerald-900 border-emerald-300 hover:bg-emerald-100'">
+                    {{ b.bucket }} ({{ b.region }})
+                  </button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">SecretId (SID) *</label>
+                  <input v-model="settingsForm.cos_secret_id" placeholder="AKIDxxxxxxxxxxxx"
+                         class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">
+                    SecretKey (SKEY) * <span class="font-normal text-slate-400">({{ settings.cos?.secret_key_masked || '未设置' }} · 留空不变)</span>
+                  </label>
+                  <input v-model="settingsForm.cos_secret_key" type="password" placeholder="输入 SecretKey..."
+                         class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">存储桶名称 (Bucket-APPID) *</label>
+                  <input v-model="settingsForm.cos_bucket" placeholder="例如：myvideo-1251234567"
+                         class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">所属地域 (Region) *</label>
+                  <input v-model="settingsForm.cos_region" list="cos-regions" placeholder="例如：ap-guangzhou"
+                         class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
+                  <datalist id="cos-regions">
+                    <option value="ap-guangzhou">广州 (ap-guangzhou)</option>
+                    <option value="ap-shanghai">上海 (ap-shanghai)</option>
+                    <option value="ap-beijing">北京 (ap-beijing)</option>
+                    <option value="ap-chengdu">成都 (ap-chengdu)</option>
+                    <option value="ap-chongqing">重庆 (ap-chongqing)</option>
+                    <option value="ap-nanjing">南京 (ap-nanjing)</option>
+                    <option value="ap-shenzhen-fsi">深圳金融 (ap-shenzhen-fsi)</option>
+                    <option value="ap-hongkong">中国香港 (ap-hongkong)</option>
+                    <option value="ap-singapore">新加坡 (ap-singapore)</option>
+                  </datalist>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">上传目录前缀 (Prefix)</label>
+                  <input v-model="settingsForm.cos_prefix" placeholder="short-videos/寒假招生"
+                         class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-700 mb-1">自定义加速域名（可选）</label>
+                  <input v-model="settingsForm.cos_custom_domain" placeholder="留空使用 COS 默认域名，或填 https://cdn.xxx.com"
+                         class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs font-mono" />
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input type="checkbox" v-model="settingsForm.cos_public_read" class="rounded text-brand-600" />
+                  <span>存储桶已开「公有读」（关闭则自动签发带时效私密直链，更安全）</span>
+                </label>
+                <div v-if="!settingsForm.cos_public_read" class="flex items-center gap-2 text-xs">
+                  <span class="text-slate-600 shrink-0">签名有效期：</span>
+                  <select v-model.number="settingsForm.cos_sign_expire_hours" class="flex-1 px-2 py-1.5 rounded-lg border border-slate-200 bg-white text-xs">
+                    <option :value="24">24 小时</option>
+                    <option :value="168">7 天（推荐）</option>
+                    <option :value="720">30 天</option>
+                    <option :value="8760">1 年</option>
+                  </select>
+                </div>
+              </div>
+
+              <div v-if="cosTestResult" class="text-xs p-2.5 rounded-xl"
+                   :class="cosTestResult.ok ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-rose-50 text-rose-700 border border-rose-200'">
+                {{ cosTestResult.message }}
+              </div>
+
+              <button type="button" @click="saveSettings"
+                      class="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold">
+                💾 保存腾讯云 COS 配置
+              </button>
+            </div>
+
+            <!-- Password Security -->
+            <div class="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+              <h3 class="font-bold text-slate-900">🔐 公网访问密码修改</h3>
+              <div class="grid grid-cols-2 gap-2.5">
+                <input v-model="pwdForm.old_password" type="password" placeholder="原密码" class="px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+                <input v-model="pwdForm.new_password" type="password" placeholder="新密码（至少4位）" class="px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+              </div>
+              <button @click="updatePassword" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold">
+                更新登录密码
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- ==================== NEW VIDEO PROJECT DRAWER ==================== -->
+  <div v-if="showNewDrawer" class="fixed inset-0 z-40 flex justify-end bg-slate-900/40 backdrop-blur-[1px]" @click.self="showNewDrawer = false">
+    <div class="w-full max-w-lg bg-white h-full overflow-y-auto p-6 shadow-2xl flex flex-col gap-4 scrollbar-thin">
+      <div class="flex items-center justify-between border-b border-slate-100 pb-3">
+        <div>
+          <h3 class="text-lg font-bold text-slate-900">新建视频项目</h3>
+          <p class="text-xs text-slate-500">将在本机工作区自动创建独立项目文件夹</p>
+        </div>
+        <button @click="showNewDrawer = false" class="text-slate-400 hover:text-slate-700 text-lg">✕</button>
+      </div>
+
+      <div>
+        <label class="block text-xs font-semibold text-slate-700 mb-1">项目名称 / 文件夹名 *</label>
+        <input v-model="newForm.title" placeholder="例如：视频6_寒假AI实操案例" class="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-brand-500" />
+      </div>
+
+      <div>
+        <label class="block text-xs font-semibold text-slate-700 mb-1">口播稿全文 * （当前 {{ newForm.script.length }} 字，预计约 {{ Math.max(10, Math.round(newForm.script.length / 4.5)) }} 秒）</label>
+        <textarea v-model="newForm.script" rows="6" placeholder="粘贴您的短视频口播稿..."
+                  class="w-full p-3 rounded-xl border border-slate-200 text-sm outline-none focus:border-brand-500"></textarea>
+      </div>
+
+      <!-- Avatar Picker -->
+      <div>
+        <label class="block text-xs font-semibold text-slate-700 mb-1.5">讲师头像选择</label>
+        <div class="flex gap-2.5 overflow-x-auto pb-1">
+          <div v-for="av in assets.avatars" :key="av.id" @click="newForm.avatar_id = av.id"
+               class="w-16 shrink-0 text-center cursor-pointer">
+            <img :src="av.url" class="w-14 h-14 mx-auto rounded-full object-cover border-2 transition"
+                 :class="newForm.avatar_id === av.id ? 'border-brand-600 ring-2 ring-brand-200' : 'border-slate-200'" />
+            <div class="text-[10px] text-slate-600 truncate mt-1">{{ av.name }}</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Outfit Picker -->
+      <div>
+        <label class="block text-xs font-semibold text-slate-700 mb-1.5">本次视频服装穿搭（支持换装）</label>
+        <select v-model="newForm.outfit_id" class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs bg-white">
+          <option v-for="o in assets.outfits" :key="o.id" :value="o.id">
+            {{ o.name }}（{{ o.mode === 'image' ? '参考图换装' : '文字穿搭' }}）
+          </option>
+        </select>
+      </div>
+
+      <!-- Voice & Models -->
+      <div class="grid grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">克隆音色</label>
+          <select v-model="newForm.voice_id" class="w-full px-2.5 py-2 rounded-xl border border-slate-200 text-xs bg-white">
+            <option v-for="v in assets.voices" :key="v.id" :value="v.id">{{ v.name }}</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">编排 Agent 模型</label>
+          <select v-model="newForm.agent_model" class="w-full px-2.5 py-2 rounded-xl border border-slate-200 text-xs bg-white">
+            <option v-for="m in settings.agy_models" :key="m.id" :value="m.id">{{ m.label }}</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Reusable Evidence -->
+      <div v-if="assets.evidence && assets.evidence.length > 0">
+        <label class="block text-xs font-semibold text-slate-700 mb-1.5">勾选要复用的真实证据图（可选）</label>
+        <div class="space-y-1.5 max-h-28 overflow-y-auto bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+          <label v-for="ev in assets.evidence" :key="ev.id" class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input type="checkbox" :value="ev.id" v-model="newForm.evidence_ids" class="rounded text-brand-600" />
+            <span class="truncate">{{ ev.name }}</span>
+          </label>
+        </div>
+      </div>
+
+      <div>
+        <label class="block text-xs font-semibold text-slate-700 mb-1">额外要求（可选）</label>
+        <input v-model="newForm.extra_requirements" placeholder="如：结尾评论区关键词【寒假】、突出深圳小学组一等奖..."
+               class="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs" />
+      </div>
+
+      <div v-if="createError" class="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700 leading-relaxed">
+        ⚠️ {{ createError }}
+      </div>
+
+      <button @click="createProject" :disabled="creating || !newForm.title.trim() || !newForm.script.trim()"
+              class="mt-auto w-full py-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold shadow-md disabled:opacity-40">
+        {{ creating ? '创建并启动中...' : '✨ 创建文件夹并启动 Antigravity 生成分镜方案' }}
+      </button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js?v=7"></script>
+</body>
+</html>
