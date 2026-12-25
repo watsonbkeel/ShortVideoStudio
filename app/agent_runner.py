@@ -402,6 +402,59 @@ class AgentRunner:
                 return
             raise RuntimeError(f"Antigravity 执行退出码 {rc}，请查看日志排查（若 Google 订阅额度已用尽，可在「模型与微云配置」切换或启用自配大模型 API）。")
 
+    @staticmethod
+    def _parse_visual_review(raw: str) -> Dict[str, str]:
+        text = (raw or "").strip()
+        candidates = [text]
+        if "```" in text:
+            candidates.extend(re.findall(r"```(?:json)?\s*(.*?)```", text, flags=re.S))
+        for candidate in candidates:
+            try:
+                data = json.loads(candidate.strip())
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                return {
+                    "decision": str(data.get("decision") or "rewrite").strip().lower(),
+                    "prompt": str(data.get("prompt") or "").strip(),
+                    "reason": str(data.get("reason") or "").strip(),
+                }
+        raise RuntimeError("视觉预审模型没有返回有效 JSON，已阻止本次图片修改，避免直接执行原始意见。")
+
+    async def _review_frame_edit(self, project_id: str, filename: str, image_path: Path, feedback: str) -> str:
+        cfg = self.cfg_mgr.load()
+        orch = {**self.cfg_mgr._default_llm_orchestrator(), **(cfg.get("llm_orchestrator") or {})}
+        if not (orch.get("base_url") and orch.get("api_key") and orch.get("model")):
+            raise RuntimeError("未配置可用于视觉预审的自配大模型 API，已阻止图片精修。")
+        reviewer = CustomLLMAgent(
+            llm_cfg=orch,
+            project_dir=self.project_mgr._project_dir(project_id),
+            log_cb=lambda lvl, msg: self.emit(project_id, lvl, msg),
+        )
+        review_prompt = (
+            f"参考图片文件：{filename}。\n"
+            f"用户原始修改意见：{feedback}\n\n"
+            "请先分析参考图片中是否有人物、脸部和五官，以及用户意见真正想改变的区域。"
+            "如果用户说‘删除人脸/这个人脸我不认识/去掉头部’，不得抹除五官、涂黑脸、留下残缺头部，"
+            "应改写为：保留人物完整头部和五官不变，仅通过裁切出画面、改为背影/远景、或改成无人物信息图来满足意图；"
+            "若无法安全实现，请 decision=reject。除用户明确要求的区域外，整体构图、人物身份、服装、背景、光影和文字全部保持不变。"
+        )
+        self.emit(project_id, "INFO", f"视觉预审 {filename}：先分析修改意见与参考图...")
+        raw = await reviewer.call_vision_review(image_path, review_prompt)
+        self.emit(project_id, "LOG", f"视觉预审原始结果 {filename}：{raw[:500]}")
+        result = self._parse_visual_review(raw)
+        if result["decision"] == "reject" or not result["prompt"]:
+            reason = result["reason"] or "修改意见可能破坏人物结构或无法安全执行"
+            raise RuntimeError(f"视觉预审拒绝本次修改：{reason}")
+        safe_prompt = (
+            f"{result['prompt']}。严格保持参考图整体构图、光影、人物身份、头部、脸部、五官、身体结构、服装、"
+            "背景及所有未提及区域完全不变；绝不抹除、涂黑、模糊、替换或重绘任何人的头部和五官，"
+            "绝不生成残缺人物。只修改用户明确指定的局部；如需画面中不出现人物，必须用自然裁切到画外、"
+            "背影或无人物构图解决，不能在原人物位置留下不自然痕迹。确保输出为纯 RGB24 PNG。"
+        )
+        self.emit(project_id, "INFO", f"视觉预审通过 {filename}：{result['reason'] or '已生成安全局部修改提示词'}")
+        return safe_prompt
+
     def _context_block(self, project_id: str) -> str:
         meta = self.project_mgr.load_meta(project_id)
         pdir = self.project_mgr._project_dir(project_id)
@@ -490,13 +543,33 @@ class AgentRunner:
     # ---------- Step 3: Batch storyboard ----------
     def trigger_storyboard_batch(self, project_id: str) -> Dict[str, Any]:
         ctx = self._context_block(project_id)
+        meta = self.project_mgr.load_meta(project_id)
         pdir = self.project_mgr._project_dir(project_id)
+        grid_mode = meta.get("storyboard_grid_mode", "grid_4in1")
+        if grid_mode == "grid_4in1":
+            gen_cmd_rule = (
+                f"2. **【启用 4 合 1 省钱四宫格模式】**：务必使用 `/Users/watson/ShortVideoStudio/.venv/bin/python` 调用 "
+                f"`gen_storyboard_images.py --manifest {pdir}/storyboard_manifest.json --out-dir {pdir}/分镜预览图_每2秒 --grid-4in1`（4 并发）！\n"
+                f"   * 脚本会自动将带 `ref_image` 的讲师出镜帧逐张高清生成（1152×2048 锁人设），将所有非露脸/纯文生图帧自动每 4 张打包进 1 张 `1440×2560` 四宫格（余 2 张走 `1440×1280`）并自动检测分割线切为标准单张 `720×1280` 纯 RGB24 PNG 直接放入 `{pdir}/分镜预览图_每2秒/`（原四宫格图静默存 `_grids/`，网页端只看到切好的单张成片帧！）；\n"
+                f"   * 写 `storyboard_manifest.json` 时保持常规逐帧写法即可（每帧一条 `{{\"filename\", \"ref_image\", \"prompt\"}}`），无需自己手动拼接四宫格 prompt；对复用真实证据图请写 `source_image` 字段或直接复制为纯 RGB24 PNG 放入目录；\n"
+            )
+            action_label = "批量生成分镜图（4合1省钱切图）"
+        else:
+            gen_cmd_rule = (
+                f"2. 使用 `/Users/watson/ShortVideoStudio/.venv/bin/python` 调用 "
+                f"`gen_storyboard_images.py --manifest {pdir}/storyboard_manifest.json --out-dir {pdir}/分镜预览图_每2秒`（4 并发，逐帧单张 1152×2048）；\n"
+            )
+            action_label = "批量生成每2秒分镜图"
+
         prompt = (
             f"用户已验收通过首帧锚点图 `01_00m00s.png`，现在进入【阶段3：批量生成全部每 2 秒高清分镜图】。\n"
-            f"请按 `视频拍摄与分镜方案.md` 编写 `{pdir}/storyboard_manifest.json`（讲师出镜帧均以 `01_00m00s.png` 为 ref_image；"
-            f"纯 B-roll/信息图 ref_image 为 null；需连贯渐进点亮的连续帧请用同锚点像素对齐；所有复用的真实小程序/打码 PDF 图直接以纯 RGB24 无透明通道 PNG 放入并确保无旧字幕），"
-            f"然后调用 `gen_storyboard_images.py` 4 并发批量生成至 `{pdir}/分镜预览图_每2秒/`，最后抽检关键帧并修复明显穿帮或错字。"
-            f"**本步只完成全部分镜图，不要启动视频生成，等待用户在网页端逐帧审核**。\n\n项目配置：\n{ctx}"
+            f"请严格按以下要求执行：\n"
+            f"1. 按 `视频拍摄与分镜方案.md` 编写 `{pdir}/storyboard_manifest.json`（讲师出镜帧均以 `01_00m00s.png` 为 ref_image；"
+            f"纯 B-roll/信息图 ref_image 为 null；需连贯渐进点亮的连续帧请用同锚点像素对齐；所有复用的真实小程序/打码 PDF 图直接以纯 RGB24 无透明通道 PNG 放入并确保无旧字幕）；\n"
+            f"{gen_cmd_rule}"
+            f"3. 【严禁事项 · 最高铁律】：**绝对禁止使用 Python/PIL/Pillow/ImageMagick/SVG/HTML/Bash 脚本代码绘制纯色底文字卡片来生成或覆盖任何分镜图！**"
+            f"**严禁编写 OCR 脚本盲检并擅自覆盖已生成的 AI 高清图！**所有非复用真实证据图的分镜帧必须 100% 由 `gen_storyboard_images.py` 调用 AI 生图模型产出；\n"
+            f"4. `gen_storyboard_images.py` 全部生成完成、且确认所有帧文件存在且为纯 RGB24 PNG 后，**立刻结束本步**，不要启动视频生成，交由用户在网页端肉眼审图并用「单张/批量精修」按需重绘。\n\n项目配置：\n{ctx}"
         )
 
         async def _run_batch_with_progress(job: JobState):
@@ -504,7 +577,29 @@ class AgentRunner:
             plan_path = pdir / "视频拍摄与分镜方案.md"
             plan_md = plan_path.read_text(encoding="utf-8") if plan_path.exists() else ""
 
+            def _auto_backup_good_frames():
+                """Immediately preserve a permanent v0 backup of every newly landed AI image (>200KB) in _history/."""
+                if not fdir.exists():
+                    return
+                hist_root = fdir / "_history"
+                for p in fdir.iterdir():
+                    if (
+                        p.is_file()
+                        and p.suffix.lower() in (".png", ".jpg", ".jpeg")
+                        and not p.name.endswith("_clean.png")
+                        and p.stat().st_size > 200_000
+                    ):
+                        hdir = hist_root / p.stem
+                        v0 = hdir / f"v0_ai_orig{p.suffix}"
+                        if not v0.exists():
+                            try:
+                                hdir.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(p, v0)
+                            except Exception:
+                                pass
+
             def _scan_counts():
+                _auto_backup_good_frames()
                 total = self.project_mgr._estimate_expected_frames(pdir, plan_md)
                 if fdir.exists():
                     done = sum(
@@ -571,7 +666,7 @@ class AgentRunner:
                         refresh=True,
                     )
 
-        return self._start_bg(project_id, "批量生成每2秒分镜图", _run_batch_with_progress)
+        return self._start_bg(project_id, action_label, _run_batch_with_progress)
 
     # ---------- Step 3c: Batch multi-frame refinement (parallel up to 4) ----------
     def trigger_batch_refine_frames(
@@ -622,10 +717,7 @@ class AgentRunner:
                 ref_ov = it["ref_override"]
                 target = fdir / fn
                 ref_path = (fdir / ref_ov) if ref_ov else target
-                edit_prompt = (
-                    f"严格保留参考图的整体构图、光影、人物五官/服装与未提及区域完全不变，仅严格按以下意见做局部修改：{fb}。"
-                    f"确保全部简体中文锐利清晰零错字，绝不出现私信/加微信字样，无未成年人正脸，无水印。"
-                )
+                edit_prompt = await self._review_frame_edit(project_id, fn, ref_path, fb)
                 cmd = [
                     "python3",
                     str(script),
@@ -718,10 +810,7 @@ class AgentRunner:
             skill_dir = Path(cfg.get("skill_dir", "/Users/watson/.gemini/config/skills/short-video-production"))
             script = skill_dir / "scripts" / "gen_storyboard_images.py"
             ref_path = (pdir / "分镜预览图_每2秒" / ref_override) if ref_override else target
-            edit_prompt = (
-                f"严格保留参考图的整体构图、光影、人物五官/服装与未提及区域完全不变，仅严格按以下意见做局部修改：{feedback}。"
-                f"确保全部简体中文锐利清晰零错字，绝不出现私信/加微信字样，无未成年人正脸，无水印。"
-            )
+            edit_prompt = await self._review_frame_edit(project_id, filename, ref_path, feedback)
             cmd = [
                 "python3",
                 str(script),
@@ -978,7 +1067,7 @@ class AgentRunner:
             f"- {person_rule}\n"
             f"- {hook_rule}\n"
             f"{style_rule}\n"
-            f"- 必须调用 `gen_storyboard_images.py`（使用配置中的生图模型 `{meta.get('image_model', 'gpt-image-2.6-sunburst')}`，并发执行）生成，并用 `read_file` 目检确认全部简体中文锐利零错字、无任何参考图旧文字残留、无「私信」字样！\n"
+            f"- 必须调用 `gen_storyboard_images.py`（使用配置中的生图模型 `{meta.get('image_model', 'gpt-image-2.6-sunburst')}`，并发执行）生成；**严禁使用 PIL/ImageMagick/HTML/代码脚本自绘纯色卡片冒充或覆盖 AI 封面**，也严禁用未看图的 OCR 脚本盲改覆盖！\n"
             f"- 生成后将首张封面相对路径（如 `封面/cover_A_xxx.png`）写入 `project.json` 的 `publish.selected_cover`（若尚未选定）。\n\n"
             f"口播稿参考：\n{meta.get('script', '')}"
         )

@@ -62,6 +62,7 @@ class CreateProjectReq(BaseModel):
     evidence_ids: List[str] = []
     agent_model: Optional[str] = "gemini-4-neon-high"
     image_model: Optional[str] = "gpt-image-2.6-sunburst"
+    storyboard_grid_mode: Optional[str] = "grid_4in1"  # grid_4in1 | single
     video_strategy: Optional[Dict[str, Any]] = None
     extra_requirements: Optional[str] = ""
     auto_start_plan: bool = True
@@ -92,6 +93,10 @@ class PlanChoiceReq(BaseModel):
     video_mode: str  # full_ai | hybrid_720p
     selected_plan_option: Optional[str] = ""
     selected_plan_title: Optional[str] = ""
+
+
+class StoryboardModeReq(BaseModel):
+    storyboard_grid_mode: str  # grid_4in1 | single
 
 
 class RefineSegmentReq(BaseModel):
@@ -512,6 +517,18 @@ async def action_anchor(project_id: str, req: FeedbackReq):
         return agent_runner.trigger_anchor(project_id, req.feedback)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.put("/api/projects/{project_id}/storyboard-mode", dependencies=[Depends(require_auth)])
+async def update_storyboard_mode(project_id: str, req: StoryboardModeReq):
+    if req.storyboard_grid_mode not in ("grid_4in1", "single"):
+        raise HTTPException(status_code=400, detail="无效的分镜生图模式，应为 grid_4in1 或 single")
+    meta = project_mgr.load_meta(project_id)
+    meta["storyboard_grid_mode"] = req.storyboard_grid_mode
+    project_mgr.save_meta(project_id, meta)
+    cn = "4合1 省钱四宫格自动切图（720×1280）" if req.storyboard_grid_mode == "grid_4in1" else "逐帧单张高清（1152×2048）"
+    agent_runner.emit(project_id, "INFO", f"分镜生图模式已切换为：{cn}")
+    return {"ok": True, "storyboard_grid_mode": req.storyboard_grid_mode}
 
 
 @app.post("/api/projects/{project_id}/actions/storyboard", dependencies=[Depends(require_auth)])

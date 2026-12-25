@@ -97,19 +97,23 @@ def _cosine_ease(t: float) -> float:
 
 def _load_9_16_rgb(path: Path, target_w: int = 1152, target_h: int = 2048) -> Image.Image:
     im = Image.open(path).convert("RGB")
-    if im.size != (target_w, target_h):
-        # Center-crop to exact 9:16 then high-quality Lanczos resize
-        tw_ratio = target_w / target_h
-        iw, ih = im.size
-        if iw / ih > tw_ratio:
-            new_w = int(round(ih * tw_ratio))
-            x0 = (iw - new_w) // 2
-            im = im.crop((x0, 0, x0 + new_w, ih))
-        else:
-            new_h = int(round(iw / tw_ratio))
-            y0 = (ih - new_h) // 2
-            im = im.crop((0, y0, iw, y0 + new_h))
-        im = im.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    # Preserve native 720x1280 frames without pointless upscale/downscale (faster + sharper!)
+    if im.size in ((720, 1280), (target_w, target_h)):
+        return im
+    tw_ratio = target_w / target_h
+    iw, ih = im.size
+    if abs((iw / ih) - tw_ratio) < 0.01 and iw >= 720:
+        return im
+    if iw / ih > tw_ratio:
+        new_w = int(round(ih * tw_ratio))
+        x0 = (iw - new_w) // 2
+        im = im.crop((x0, 0, x0 + new_w, ih))
+    else:
+        new_h = int(round(iw / tw_ratio))
+        y0 = (ih - new_h) // 2
+        im = im.crop((0, y0, iw, y0 + new_h))
+    out_size = (720, 1280) if im.size[0] <= 800 else (target_w, target_h)
+    im = im.resize(out_size, Image.Resampling.LANCZOS)
     return im
 
 

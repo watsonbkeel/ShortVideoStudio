@@ -97,12 +97,14 @@ createApp({
         voice_id: 'voice_real_5s',
         evidence_ids: [],
         agent_model: 'gemini-4-neon-high',
+        storyboard_grid_mode: 'grid_4in1',
         extra_requirements: '',
       },
 
       // Project workspace states
       videoRenderTab: 'hybrid',
       planChoiceMode: 'hybrid_720p',
+      storyboardGridMode: 'grid_4in1',
       selectedPlanOption: '',
       selectedPlanTitle: '',
       hybridMotionStyle: 'smooth_push',
@@ -138,6 +140,8 @@ createApp({
       return this.currentProject?.job?.status === 'running';
     },
     readyBatchCount() {
+      const hasCommon = (this.batchCommonHint || '').trim().length > 0;
+      if (hasCommon) return this.batchRefineQueue.length;
       return this.batchRefineQueue.filter(it => (it.feedback || '').trim().length > 0).length;
     },
     anchorFrame() {
@@ -318,6 +322,7 @@ createApp({
         voice_id: defVo?.id || '',
         evidence_ids: [],
         agent_model: this.settings.default_agent_model || 'gemini-4-neon-high',
+        storyboard_grid_mode: 'grid_4in1',
         extra_requirements: '',
       };
       this.createError = '';
@@ -392,9 +397,15 @@ createApp({
         const started = this.currentProject.job.started_at;
         this.elapsedSec = Math.max(0, Math.floor(Date.now() / 1000 - started));
         if (!this.elapsedTimer) {
+          this._pollTick = 0;
           this.elapsedTimer = setInterval(() => {
             if (this.currentProject?.job?.status === 'running' && this.currentProject.job.started_at) {
               this.elapsedSec = Math.max(0, Math.floor(Date.now() / 1000 - this.currentProject.job.started_at));
+              // Fallback sync every 8s in case SSE dropped during a long-running task
+              this._pollTick = (this._pollTick || 0) + 1;
+              if (this._pollTick % 8 === 0 && this.currentProject?.id) {
+                this.loadProjectDetail(this.currentProject.id, false).catch(() => {});
+              }
             } else {
               this.stopElapsedTimer();
             }
@@ -423,6 +434,7 @@ createApp({
 
       // Sync chosen video mode & plan option
       this.planChoiceMode = d.video_mode || 'hybrid_720p';
+      this.storyboardGridMode = d.storyboard_grid_mode || 'grid_4in1';
       this.selectedPlanOption = d.selected_plan_option || '';
       this.selectedPlanTitle = d.selected_plan_title || '';
       if (!this.selectedPlanOption && d.plan_options && d.plan_options.length > 0) {
@@ -599,6 +611,22 @@ createApp({
       await this.triggerStoryboardBatch();
     },
 
+    async saveStoryboardMode() {
+      if (!this.currentProject) return;
+      try {
+        await this.api(`/api/projects/${encodeURIComponent(this.currentProject.id)}/storyboard-mode`, {
+          method: 'PUT',
+          body: JSON.stringify({ storyboard_grid_mode: this.storyboardGridMode }),
+        });
+        this.currentProject.storyboard_grid_mode = this.storyboardGridMode;
+        this.notify(
+          this.storyboardGridMode === 'grid_4in1'
+            ? '已切换为 ⚡ 4合1 省钱四宫格切图模式（网页只展示切好的单张画面）'
+            : '已切换为 🎯 逐帧单张高清模式'
+        );
+      } catch (e) { this.notify(e.message, 'error'); }
+    },
+
     async triggerStoryboardBatch() {
       try {
         await this.api(`/api/projects/${encodeURIComponent(this.currentProject.id)}/actions/storyboard`, { method: 'POST' });
@@ -685,15 +713,20 @@ createApp({
     },
 
     async submitBatchRefine() {
+      const common = (this.batchCommonHint || '').trim();
       const valid = this.batchRefineQueue
-        .filter(it => (it.feedback || '').trim())
-        .map(it => ({
-          filename: it.filename,
-          feedback: it.feedback.trim(),
-          ref_override: it.ref_override || null,
-        }));
+        .map(it => {
+          const own = (it.feedback || '').trim();
+          const merged = own && common ? `${own}；${common}` : (own || common);
+          return {
+            filename: it.filename,
+            feedback: merged,
+            ref_override: it.ref_override || null,
+          };
+        })
+        .filter(it => it.feedback.length > 0);
       if (!valid.length) {
-        this.notify('请先为至少一张选中的分镜图填写修改意见', 'error');
+        this.notify('请先在下方为选中的图片填写修改意见，或在上方填写公共修改意见', 'error');
         return;
       }
       try {
@@ -702,9 +735,9 @@ createApp({
           body: JSON.stringify({ items: valid, max_concurrency: 4 }),
         });
         this.notify(`已提交 ${valid.length} 张分镜图 4 并发批量精修！`);
-        // Remove submitted items from queue so user sees clean state
         const submittedSet = new Set(valid.map(v => v.filename));
         this.batchRefineQueue = this.batchRefineQueue.filter(it => !submittedSet.has(it.filename));
+        this.batchCommonHint = '';
         await this.refreshCurrentProject();
       } catch (e) { this.notify(e.message, 'error'); }
     },

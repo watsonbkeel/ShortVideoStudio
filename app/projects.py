@@ -347,6 +347,7 @@ class ProjectManager:
         }
         meta.setdefault("frame_modes", {})
         meta.setdefault("video_mode", "hybrid_720p")
+        meta.setdefault("storyboard_grid_mode", "grid_4in1")
         meta.setdefault("selected_plan_option", "")
         meta.setdefault("selected_plan_title", "")
         meta.setdefault("cos", {})
@@ -385,6 +386,7 @@ class ProjectManager:
             "evidence_ids": payload.get("evidence_ids") or [],
             "agent_model": payload.get("agent_model") or "gemini-4-neon-high",
             "image_model": payload.get("image_model") or "gpt-image-2.6-sunburst",
+            "storyboard_grid_mode": payload.get("storyboard_grid_mode") or "grid_4in1",
             "video_strategy": payload.get("video_strategy") or {
                 "mode": "cost_optimal_30s",
                 "job_model": "seedance-2.5-job-w",
