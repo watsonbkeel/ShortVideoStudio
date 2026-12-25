@@ -133,6 +133,11 @@ class FrameModesReq(BaseModel):
     video_mode: Optional[str] = None
 
 
+class VoiceChoiceReq(BaseModel):
+    voice_id: str
+    motion_lines: Dict[str, str] = {}
+
+
 class HybridRenderReq(BaseModel):
     motion_only: bool = False
     sec_per_frame: float = 2.0
@@ -456,6 +461,12 @@ async def get_project(project_id: str):
         detail = project_mgr.get_project_detail(project_id)
     except (FileNotFoundError, ValueError):
         raise HTTPException(status_code=404, detail="项目不存在")
+    from .hybrid_voice import display_voice, FOLDER, model_name
+    voice = asset_mgr.get_item('voices', detail.get('voice_id'))
+    ref = Path(voice['abs_path']) if voice and voice.get('abs_path') else None
+    hybrid = detail['hybrid']
+    display_voice(project_mgr._project_dir(project_id) / FOLDER, project_id, hybrid['blocks'], hybrid['clips'], detail.get('voice_id'), ref)
+    hybrid['review_model'] = model_name(cfg_mgr.load(), detail)
     detail["job"] = agent_runner.get_job_status(project_id)
     detail["logs"] = agent_runner.recent_logs(project_id, limit=100)
     return detail
@@ -760,6 +771,10 @@ async def upload_custom_cover(project_id: str, file: UploadFile = File(...)):
 async def update_frame_modes(project_id: str, req: FrameModesReq):
     meta = project_mgr.load_meta(project_id)
     fm = dict(meta.get("frame_modes") or {})
+    if any(v in ('motion', 'talking') and v != fm.get(k) for k,v in req.frame_modes.items()):
+        # Overrides are keyed by block number and cannot be reused after regrouping.
+        if meta.get('motion_lines'):
+            meta.setdefault('motion_lines_history', []).append(meta.pop('motion_lines'))
     for k, v in req.frame_modes.items():
         if v in ("talking", "motion"):
             fm[k] = v
@@ -769,6 +784,33 @@ async def update_frame_modes(project_id: str, req: FrameModesReq):
     project_mgr.save_meta(project_id, meta)
     detail = project_mgr.get_project_detail(project_id)
     return {"ok": True, "hybrid": detail["hybrid"], "frame_modes": detail["frame_modes"]}
+
+
+@app.put('/api/projects/{project_id}/hybrid/voice', dependencies=[Depends(require_auth)])
+async def save_hybrid_voice(project_id: str, req: VoiceChoiceReq):
+    from .hybrid_voice import get_ref
+    if agent_runner.get_job_status(project_id).get('status') == 'running':
+        raise HTTPException(status_code=409, detail='请等当前任务结束再修改音色')
+    try:
+        get_ref(asset_mgr, req.voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    d = project_mgr.get_project_detail(project_id)
+    keys = {str(b['block_index']) for b in d['hybrid']['blocks'] if b['mode']=='motion'}
+    if any(k not in keys or len(s)>1000 for k,s in req.motion_lines.items()):
+        raise HTTPException(status_code=400, detail='时间轴已变化或台词过长')
+    meta = project_mgr.load_meta(project_id)
+    meta.update(voice_id=req.voice_id, motion_lines={k:s.strip() for k,s in req.motion_lines.items() if s.strip()})
+    project_mgr.save_meta(project_id, meta)
+    return {'ok':True}
+
+
+@app.post('/api/projects/{project_id}/actions/hybrid-dub', dependencies=[Depends(require_auth)])
+async def action_dub(project_id: str, block_index: Optional[int] = None):
+    try:
+        return agent_runner.trigger_dub(project_id, block_index)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @app.post("/api/projects/{project_id}/actions/hybrid-render", dependencies=[Depends(require_auth)])
@@ -790,6 +832,14 @@ async def action_export_jianying(project_id: str):
             cov_path = project_mgr.resolve_project_file(project_id, sel_cov)
         except Exception:
             cov_path = None
+    from .hybrid_voice import get_ref, published, FOLDER
+    hdir = pdir / FOLDER
+    for b in detail['hybrid']['blocks']:
+        if b['mode']=='motion' and (hdir / '_voice').exists():
+            ref = get_ref(asset_mgr, detail.get('voice_id'))
+            b['dubbed_path'] = published(hdir,b,detail['voice_id'],ref,hdir / b['output_filename'])
+            if not b['dubbed_path'] and b['output_filename'] not in detail.get('manual_audio', {}):
+                raise HTTPException(status_code=409, detail='尚有未校准的动效段，请先完成配音检查')
     zip_p = build_jianying_bundle(pdir, detail, detail["hybrid"], cov_path)
     return {"ok": True, "filename": zip_p.name, "size_mb": round(zip_p.stat().st_size / (1024 * 1024), 2)}
 
@@ -807,6 +857,9 @@ async def mux_hybrid_audio(
     tmp_audio.write_bytes(await file.read())
     try:
         await mux_custom_audio_onto_clip(ffmpeg, video_mp4, tmp_audio, video_mp4)
+        meta = project_mgr.load_meta(project_id)
+        meta.setdefault('manual_audio', {})[video_mp4.name] = video_mp4.stat().st_mtime_ns
+        project_mgr.save_meta(project_id, meta)
     finally:
         tmp_audio.unlink(missing_ok=True)
     agent_runner.emit(project_id, "INFO", f"已将自录音频合入 720P 动效段：{video_mp4.name}", {"refresh": True})

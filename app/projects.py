@@ -476,6 +476,8 @@ class ProjectManager:
             fr["mode"] = frame_modes[fn]
 
         hybrid_summary = compute_hybrid_blocks(frames, frame_modes)
+        from .hybrid_voice import assign_lines
+        assign_lines(hybrid_summary['blocks'], plan_md, meta.get('script') or '', meta.get('motion_lines'))
         # Scan existing rendered hybrid 720P clips & Jianying bundle
         hdir = pdir / "混合省钱素材"
         hybrid_clips = []

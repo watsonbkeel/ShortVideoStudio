@@ -432,7 +432,7 @@ def build_jianying_bundle(
         "【主轨道按序号拖入顺序】",
     ]
     for b in hybrid_info["blocks"]:
-        kind = "真人口播（AI已带干声）" if b["mode"] == "talking" else "代码动效720P（无声，需在剪映自录配音）"
+        kind = '真人口播' if b['mode'] == 'talking' else ('代码动效（已配音及校时）' if b.get('dubbed_path') else '代码动效（原始音轨）')
         guide_lines.append(
             f"  {b['output_filename']}  |  {kind}  |  约 {b['duration_sec']}s（原分镜 {b['start_label']}–{b['end_label']}，共 {b['frame_count']} 帧）"
         )
@@ -463,7 +463,8 @@ def build_jianying_bundle(
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(guide_txt, arcname=guide_txt.name)
         for mp4 in sorted(hdir.glob("*.mp4"), key=lambda x: x.name):
-            zf.write(mp4, arcname=mp4.name)
+            alternate = next((b.get('dubbed_path') for b in hybrid_info['blocks'] if b['output_filename']==mp4.name), None)
+            zf.write(alternate or mp4, arcname=mp4.name)
         if selected_cover_path and selected_cover_path.exists():
             zf.write(selected_cover_path, arcname=f"99_主封面_{selected_cover_path.name}")
 

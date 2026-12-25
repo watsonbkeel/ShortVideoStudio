@@ -1,3 +1,7 @@
+# Local model weights, isolated runtime and private work logs
+/.local-voice/
+/.workbuddy/memory/
+
 # Python
 __pycache__/
 *.py[cod]

@@ -19,6 +19,15 @@ from .motion_engine import (
 from .projects import ProjectManager
 
 
+# 与 README_部署与使用指南.md 第 5 节保持一致；覆盖旧模板中的互动要求。
+CONTENT_RULE = (
+    "【项目内容规则，优先于旧模板、参考图及保留原文的要求；规则本身不要上屏】"
+    "分镜、封面、尾卡、字幕、口播和发布文案均不要求观众评论、留言、回复关键词、扣数字、关注、点赞、收藏或转发。"
+    "禁止用资料、优惠或名额换互动，禁止私信、加微信、扫码导流，也不得用按钮、箭头、谐音或跨帧暗示。"
+    "用具体作品、步骤、结论或不要求回复的主题问题替代，拒绝满屏互动卡。"
+)
+
+
 class JobState:
     def __init__(self, project_id: str, action: str):
         self.project_id = project_id
@@ -274,6 +283,13 @@ class AgentRunner:
         pdir = self.project_mgr._project_dir(project_id)
         orch = {**self.cfg_mgr._default_llm_orchestrator(), **(cfg.get("llm_orchestrator") or {})}
 
+        prompt += (
+            f"\n\n{CONTENT_RULE}\n"
+            "本项目不采用外部技能中的默认互动结尾。生成前逐帧检查，包括四宫格各格、屏幕小字与底部提示条，"
+            "每条生图提示词只列允许上屏的具体内容，不照搬旧图互动话术。检查相邻画面与文案组合是否构成诱导。"
+            "如需更改已确认的口播稿，先报告位置、原句和替代建议，等待确认，不擅改或直接生成相关素材。"
+        )
+
         async def _run_custom():
             agent = CustomLLMAgent(
                 llm_cfg=orch,
@@ -437,7 +453,8 @@ class AgentRunner:
             "请先分析参考图片中是否有人物、脸部和五官，以及用户意见真正想改变的区域。"
             "如果用户说‘删除人脸/这个人脸我不认识/去掉头部’，不得抹除五官、涂黑脸、留下残缺头部，"
             "应改写为：保留人物完整头部和五官不变，仅通过裁切出画面、改为背影/远景、或改成无人物信息图来满足意图；"
-            "若无法安全实现，请 decision=reject。除用户明确要求的区域外，整体构图、人物身份、服装、背景、光影和文字全部保持不变。"
+            "若无法安全实现，请 decision=reject。除用户指定区域和诱导互动元素外，保持构图、人物身份、服装、背景、光影和文字不变。"
+            f"{CONTENT_RULE}检查原图和修改意见，明确指定需替换的诱导区域及替代内容，不复述违规文字；无法判断时拒绝。"
         )
         self.emit(project_id, "INFO", f"视觉预审 {filename}：先分析修改意见与参考图...")
         raw = await reviewer.call_vision_review(image_path, review_prompt)
@@ -449,7 +466,7 @@ class AgentRunner:
         safe_prompt = (
             f"{result['prompt']}。严格保持参考图整体构图、光影、人物身份、头部、脸部、五官、身体结构、服装、"
             "背景及所有未提及区域完全不变；绝不抹除、涂黑、模糊、替换或重绘任何人的头部和五官，"
-            "绝不生成残缺人物。只修改用户明确指定的局部；如需画面中不出现人物，必须用自然裁切到画外、"
+            f"{CONTENT_RULE}绝不生成残缺人物。只修改指定局部和诱导互动元素；如需画面中不出现人物，必须用自然裁切到画外、"
             "背影或无人物构图解决，不能在原人物位置留下不自然痕迹。确保输出为纯 RGB24 PNG。"
         )
         self.emit(project_id, "INFO", f"视觉预审通过 {filename}：{result['reason'] or '已生成安全局部修改提示词'}")
@@ -492,7 +509,7 @@ class AgentRunner:
             f"- 指定生图模型：{meta.get('image_model', 'gpt-image-2.6-sunburst')}",
             f"- 用户当前选定的视频出片模式：{vmode_cn}" + (f"（已选方案：{plan_title}）" if plan_title else ""),
             f"- 视频最低成本分段策略：确保每句完整前提下尽量贴近 30s 满额走按次模型 `{vs.get('job_model', 'seedance-2.5-job-w')}`，仅尾段剩余秒数走按秒模型 `{vs.get('sec_model', 'seedance-2.5-sec-a')}`（分辨率 720p，每段参考图 ≤ 10 张，默认并发提交）",
-            "- 铁律合规：讲师露脸占比约 22%~25%；严禁反装笔记本屏幕；严禁未成年/老人正脸；官方 PDF 学生姓名全打码；严禁出现「私信」「加微信」字样，仅引导评论区留言。",
+            "- 铁律合规：讲师露脸占比约 22%~25%；严禁反装笔记本屏幕；严禁未成年/老人正脸；官方 PDF 学生姓名全打码；结尾展示实际作品或总结方法，不设置互动任务。",
         ])
         if meta.get("extra_requirements"):
             lines.append(f"- 额外要求：{meta['extra_requirements']}")
@@ -895,6 +912,12 @@ class AgentRunner:
         return self._start_bg(project_id, f"精修视频分段 {segment_name}", lambda job: self._run_agy(job, project_id, prompt))
 
     # ---------- Step 5: Merge final MP4 with balanced loudness ----------
+    def trigger_dub(self, project_id: str, block_index: Optional[int] = None):
+        from .hybrid_voice import prepare
+        async def dub(job):
+            await prepare(self, job, project_id, selected=block_index, regenerate=block_index is not None)
+        return self._start_bg(project_id, 'CosyVoice3 本机配音与音画校准', dub)
+
     def trigger_merge_final(
         self,
         project_id: str,
@@ -922,8 +945,17 @@ class AgentRunner:
             if len(inputs) != len(raw_inputs):
                 self.emit(project_id, "WARN", f"已自动过滤 {len(raw_inputs) - len(inputs)} 个非正片文件（旧版完整成片/未切分原片），仅合并 {len(inputs)} 个有效正片分段。")
             out_dir = inputs[0].parent
-            norm_dir = out_dir / "_norm_tmp"
-            norm_dir.mkdir(parents=True, exist_ok=True)
+            from .hybrid_voice import FOLDER, prepare, worker, check_mux
+            hybrid_merge = any((pdir / FOLDER).resolve() in p.parents for p in inputs)
+            if hybrid_merge:
+                out_dir = pdir / FOLDER
+                expected = [out_dir / b['output_filename'] for b in self.project_mgr.get_project_detail(project_id)['hybrid']['blocks']]
+                if inputs != expected:
+                    raise ValueError('混合时间轴缺段、错序或混入旧版本，请先补齐对应的出镜和动效片段。')
+                inputs = await prepare(self, job, project_id, complete=True)
+            import uuid
+            norm_dir = out_dir / ('_norm_' + uuid.uuid4().hex)
+            norm_dir.mkdir(parents=True, exist_ok=False)
             mode_tag = "混合720P" if "混合" in out_dir.name else "全片AI"
             ts_tag = time.strftime("%m%d_%H%M")
             final_out = out_dir / f"完整成片_{mode_tag}_{ts_tag}.mp4"
@@ -975,7 +1007,7 @@ class AgentRunner:
                 "-map", "[v]", "-map", "[a]",
                 "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
                 "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
-                str(final_out),
+                str(norm_dir / 'joined.mp4'),
             ])
             p_cat = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
             job.proc = p_cat
@@ -983,6 +1015,13 @@ class AgentRunner:
             if p_cat.returncode != 0:
                 raise RuntimeError("ffmpeg 拼接完整成片失败")
 
+            joined = norm_dir / 'joined.mp4'
+            if hybrid_merge:
+                streams = await worker(job, ffmpeg, [dict(source=f, probe_only=True) for f in inputs + [joined]])
+                check_mux(streams[-1], sum(s['video'] for s in streams[:-1]))
+            if job.status == 'cancelled' or final_out.exists():
+                raise RuntimeError('任务已取消或目标文件已存在，未覆盖原片')
+            joined.rename(final_out)
             shutil.rmtree(norm_dir, ignore_errors=True)
             size_mb = round(final_out.stat().st_size / (1024 * 1024), 2)
             self.update_progress(project_id, job, total_steps, total_steps, label=f"本地完整成片已生成 ({size_mb} MB)", refresh=True)
@@ -1006,11 +1045,11 @@ class AgentRunner:
             f"并**直接写入 `{pdir}/project.json` 的 `publish.platforms` 字段**（保留 `project.json` 中其他所有字段完全不变！）。\n\n"
             f"写入的 JSON 结构必须严格为：\n"
             f'```json\n"platforms": {{\n'
-            f'  "xiaohongshu": {{"title": "≤20字痛点/干货爆款标题含适度Emoji", "body": "分段清晰、真诚专业、适合深圳家长的干货正文", "tags": "#深圳家长 #少儿科创 ...", "pinned_comment": "首评互动置顶引导关键词"}},\n'
-            f'  "wechat_channels": {{"title": "权威克制适合朋友圈转发的标题", "body": "走心有信任感的短视频描述", "tags": "#深圳教育 #AI素养 ...", "pinned_comment": "评论区置顶引导"}},\n'
-            f'  "douyin": {{"title": "强钩子反差悬念标题", "body": "短句高节奏易读正文", "tags": "#深圳 #AI教育 ...", "pinned_comment": "评论区互动钩子"}}\n'
+            f'  "xiaohongshu": {{"title": "≤20字实用主题标题", "body": "分段清晰、真诚专业、适合深圳家长的干货正文", "tags": "#深圳家长 #少儿科创 ...", "pinned_comment": "补充一个操作步骤或留空"}},\n'
+            f'  "wechat_channels": {{"title": "权威克制适合朋友圈转发的标题", "body": "走心有信任感的短视频描述", "tags": "#深圳教育 #AI素养 ...", "pinned_comment": "补充案例背景或留空"}},\n'
+            f'  "douyin": {{"title": "强钩子反差悬念标题", "body": "短句高节奏易读正文", "tags": "#深圳 #AI教育 ...", "pinned_comment": "补充实用要点或留空"}}\n'
             f"}}\n```\n"
-            f"硬性合规要求：全部标题/正文/置顶评论均**严禁出现「私信」「加微信」「保奖」「稳进」等限流违禁词**，只引导评论区留言关键词（严格与本条口播稿里的关键词保持一致）。"
+            "标题、正文、标签和置顶评论均不得出现私信、加微信、保奖、稳进等话术。无新增信息时置顶评论填空字符串。"
             f"{hint_line}\n\n口播稿参考：\n{meta.get('script', '')}"
         )
         return self._start_bg(project_id, "生成三平台发布文案（小红书/视频号/抖音）", lambda job: self._run_agy(job, project_id, prompt))
@@ -1046,7 +1085,7 @@ class AgentRunner:
         hook_rule = (
             f"用户指定主钩子/设计要求：{hook_text.strip()}"
             if hook_text.strip()
-            else "请自动提炼本条口播稿最戳深圳家长痛点的超强主钩子（顶部短引子 + 2行超大主标题 + 副标题胶囊 + 2个权威标签 + 底部行动条）。"
+            else "请自动提炼本条口播稿最戳深圳家长痛点的超强主钩子（顶部短引子 + 2行超大主标题 + 副标题胶囊 + 2个权威标签 + 底部内容摘要）。"
         )
         if style_ref_item and style_ref_item.get("abs_path"):
             style_rule = (
@@ -1085,7 +1124,7 @@ class AgentRunner:
             script = skill_dir / "scripts" / "gen_storyboard_images.py"
             edit_prompt = (
                 f"基于参考封面图，保留整体高级排版和 3:4 居中安全区，严格按以下意见局部修改：{feedback}。"
-                f"确保全部简体中文大字锐利清晰零错字，不出现私信/加微信字样，无水印。"
+                f"{CONTENT_RULE}参考图已有的诱导互动元素也要去除，确保简体中文清晰无错字，无水印。"
             )
             cmd = [
                 "python3",
@@ -1159,6 +1198,12 @@ class AgentRunner:
                     log_cb=lambda m: self.emit(project_id, "LOG", m),
                 )
 
+            if motion_blocks:
+                from .hybrid_voice import prepare
+                dubbed = await prepare(self, job, project_id)
+                for block, clip in zip(motion_blocks, dubbed):
+                    block['dubbed_path'] = clip
+
             # Step B: If not motion_only, pack ALL talking blocks into ONE single dry-voice Seedance 720P call!
             talking_blocks = [b for b in blocks if b["mode"] == "talking"]
             if not motion_only and talking_blocks:
@@ -1219,5 +1264,5 @@ class AgentRunner:
             zip_p = build_jianying_bundle(pdir, meta, hybrid, cov_path)
             self.emit(project_id, "INFO", f"📦 剪映素材包已打包完成：{zip_p.name}（统一 720×1280 @ 24fps）")
 
-        label = "免费生成全部720P代码动效与剪映包" if motion_only else "极省混合模式：720P动效+单次口播AI"
+        label = '720P动效、本机配音与同步检查' if motion_only else '混合模式：动效配音与同步检查 + 口播AI'
         return self._start_bg(project_id, label, _run_hybrid)

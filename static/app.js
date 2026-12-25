@@ -885,13 +885,37 @@ createApp({
       } catch (e) { this.notify(e.message, 'error'); }
     },
 
+    async saveVoice(id, block = null) {
+      const p = this.currentProject;
+      const lines = { ...(p.motion_lines || {}) };
+      if (block) {
+        const value = prompt('本段实际朗读的台词（清空恢复分镜稿）', block.narration);
+        if (value === null) return;
+        lines[String(block.block_index)] = value;
+      }
+      try {
+        await this.api(`/api/projects/${encodeURIComponent(p.id)}/hybrid/voice`, {
+          method: 'PUT', body: JSON.stringify({ voice_id: id, motion_lines: lines }),
+        });
+        this.notify('已保存。受影响的动效会按新设置重新配音');
+      } catch (e) { this.notify(e.message, 'error'); }
+      await this.refreshCurrentProject();
+    },
+    async dubMotion(block = null) {
+      try {
+        const query = block ? `?block_index=${block}` : '';
+        await this.api(`/api/projects/${encodeURIComponent(this.currentProject.id)}/actions/hybrid-dub${query}`, { method:'POST' });
+        this.notify('正在本机配音，并由项目模型审片校时');
+        await this.refreshCurrentProject();
+      } catch (e) { this.notify(e.message, 'error'); }
+    },
     async triggerHybridRender(motionOnly) {
       try {
         await this.api(`/api/projects/${encodeURIComponent(this.currentProject.id)}/actions/hybrid-render`, {
           method: 'POST',
           body: JSON.stringify({ motion_only: motionOnly, sec_per_frame: 2.0, motion_style: this.hybridMotionStyle }),
         });
-        this.notify(motionOnly ? '正在免费生成全部 720P 代码动效段...' : '已启动极省混合模式：720P动效 + 单次口播AI...');
+        this.notify(motionOnly ? '正在生成 720P 动效、本机配音并检查同步...' : '已启动极省混合模式：720P动效 + 单次口播AI...');
         await this.refreshCurrentProject();
       } catch (e) { this.notify(e.message, 'error'); }
     },
@@ -919,9 +943,13 @@ createApp({
     },
 
     async mergeHybridClips() {
-      const clips = (this.currentProject.hybrid?.clips || []).filter(
-        c => /^(?!00_)\d{2}_/.test(c.filename) && !c.filename.includes('完整') && c.filename !== 'talking_packed.mp4'
-      );
+      const { blocks, clips: available } = this.currentProject.hybrid;
+      const clips = blocks.map(b => available.find(c => c.filename === b.output_filename));
+      const missing = blocks.filter((b, i) => !clips[i]);
+      if (missing.length) {
+        this.notify(`缺少第 ${missing.map(b => b.block_index).join('、')} 段。请补齐后再合并，或仅给现有动效配音。`, 'error');
+        return;
+      }
       if (!clips.length) {
         this.notify('暂无可合并的序号片段（01_~99_）', 'error');
         return;
