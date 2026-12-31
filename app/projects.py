@@ -45,18 +45,24 @@ class ProjectManager:
         self.workspace_root = Path(workspace_root).expanduser().resolve()
 
     def _project_dir(self, project_id: str) -> Path:
-        if "/" in project_id or "\\" in project_id or ".." in project_id:
+        if (not project_id or project_id.startswith(".") or project_id.casefold() == "_studio"
+                or project_id in SKIP_DIRS or "/" in project_id or "\\" in project_id
+                or ".." in project_id or "\x00" in project_id):
             raise ValueError("Invalid project id")
         p = (self.workspace_root / project_id).resolve()
-        if p.parent != self.workspace_root:
+        if p.parent != self.workspace_root or (self.workspace_root / project_id).is_symlink():
             raise ValueError("Path escapes workspace")
         return p
+
+    def require_project(self, project_id: str) -> None:
+        if not self._is_video_project_dir(self._project_dir(project_id)):
+            raise FileNotFoundError("项目不存在")
 
     def _meta_path(self, pdir: Path) -> Path:
         return pdir / "project.json"
 
     def _is_video_project_dir(self, pdir: Path) -> bool:
-        if not pdir.is_dir() or pdir.name.startswith(".") or pdir.name in SKIP_DIRS:
+        if not pdir.is_dir() or pdir.is_symlink() or pdir.name.startswith(".") or pdir.name in SKIP_DIRS:
             return False
         if (pdir / "project.json").exists():
             return True
@@ -350,6 +356,12 @@ class ProjectManager:
         meta.setdefault("storyboard_grid_mode", "grid_4in1")
         meta.setdefault("selected_plan_option", "")
         meta.setdefault("selected_plan_title", "")
+        meta.setdefault("video_strategy", {})
+        meta["video_strategy"].setdefault("mode", "cost_optimal_30s")
+        meta["video_strategy"].setdefault("job_model", "seedance-2.5-job-w")
+        meta["video_strategy"].setdefault("sec_model", "seedance-2.5-sec-a")
+        meta["video_strategy"].setdefault("video_model", "")
+        meta["video_strategy"].setdefault("talking_model", "")
         meta.setdefault("cos", {})
         meta.setdefault("cos_files", {})
         return meta
@@ -368,9 +380,9 @@ class ProjectManager:
         folder_name = sanitize_folder_name(raw_name)
         pdir = self._project_dir(folder_name)
         if pdir.exists():
-            folder_name = f"{folder_name}_{int(time.time()) % 10000}"
+            folder_name = f"{folder_name}_{time.time_ns()}"
             pdir = self._project_dir(folder_name)
-        pdir.mkdir(parents=True, exist_ok=True)
+        pdir.mkdir(parents=True, exist_ok=False)
         (pdir / "分镜预览图_每2秒").mkdir(exist_ok=True)
         (pdir / "成片_Seedance2.5").mkdir(exist_ok=True)
         (pdir / "logs").mkdir(exist_ok=True)
@@ -382,15 +394,18 @@ class ProjectManager:
             "script": (payload.get("script") or "").strip(),
             "avatar_id": payload.get("avatar_id"),
             "outfit_id": payload.get("outfit_id") or "outfit_keep",
-            "voice_id": payload.get("voice_id") or "voice_real_5s",
+            "voice_id": payload.get("voice_id", "voice_real_5s"),
             "evidence_ids": payload.get("evidence_ids") or [],
             "agent_model": payload.get("agent_model") or "gemini-4-neon-high",
             "image_model": payload.get("image_model") or "gpt-image-2.6-sunburst",
             "storyboard_grid_mode": payload.get("storyboard_grid_mode") or "grid_4in1",
-            "video_strategy": payload.get("video_strategy") or {
+            "video_strategy": {
                 "mode": "cost_optimal_30s",
                 "job_model": "seedance-2.5-job-w",
                 "sec_model": "seedance-2.5-sec-a",
+                "video_model": "",
+                "talking_model": "",
+                **(payload.get("video_strategy") or {}),
             },
             "extra_requirements": (payload.get("extra_requirements") or "").strip(),
             "conversation_id": None,
@@ -475,7 +490,14 @@ class ProjectManager:
                     frame_modes[fn] = "motion"
             fr["mode"] = frame_modes[fn]
 
-        hybrid_summary = compute_hybrid_blocks(frames, frame_modes)
+        hybrid_summary = compute_hybrid_blocks(frames, frame_modes, block_durations=meta.get('block_durations'))
+        video_strategy = meta.get('video_strategy') or {}
+        selected_talking_model = (video_strategy.get('talking_model') or '').strip()
+        if selected_talking_model and hybrid_summary.get('talking_blocks'):
+            hybrid_summary['recommended_model'] = selected_talking_model
+            hybrid_summary['model_selection'] = '用户指定'
+        else:
+            hybrid_summary['model_selection'] = '按时长自动选择'
         from .hybrid_voice import assign_lines
         assign_lines(hybrid_summary['blocks'], plan_md, meta.get('script') or '', meta.get('motion_lines'))
         # Scan existing rendered hybrid 720P clips & Jianying bundle
@@ -483,8 +505,9 @@ class ProjectManager:
         hybrid_clips = []
         jianying_zip = None
         if hdir.exists():
+            active_names = {b['output_filename'] for b in hybrid_summary['blocks']}
             for mp4 in sorted(hdir.glob("*.mp4"), key=lambda x: x.name):
-                if "完整" in mp4.name or "final" in mp4.name.lower() or mp4.name == "talking_packed.mp4":
+                if mp4.name not in active_names:
                     continue
                 rel = f"混合省钱素材/{mp4.name}"
                 hybrid_clips.append({
@@ -560,13 +583,74 @@ class ProjectManager:
 
     def rollback_frame(self, project_id: str, filename: str, history_filename: str) -> bool:
         pdir = self._project_dir(project_id)
-        cur = pdir / "分镜预览图_每2秒" / filename
-        hist = pdir / "分镜预览图_每2秒" / "_history" / cur.stem / history_filename
-        if not hist.exists():
+        if Path(history_filename).name != history_filename or Path(history_filename).suffix.lower() not in ('.png', '.jpg', '.jpeg'):
+            return False
+        cur = self._frame_path(project_id, filename)
+        folder = pdir / "分镜预览图_每2秒" / "_history" / cur.stem
+        hist = (folder / history_filename).resolve()
+        if hist.parent != folder or not hist.is_file():
             return False
         self.backup_frame(project_id, filename)
         shutil.copy2(hist, cur)
         return True
+
+    def _frame_path(self, project_id: str, filename: str) -> Path:
+        if not filename or Path(filename).name != filename or Path(filename).suffix.lower() not in (".png", ".jpg", ".jpeg"):
+            raise ValueError("无效的分镜文件名")
+        pdir = self._project_dir(project_id)
+        fdir = pdir / "分镜预览图_每2秒"
+        target = (fdir / filename).resolve()
+        if target.parent != fdir or (fdir / filename).is_symlink():
+            raise ValueError("分镜文件必须位于分镜预览图目录")
+        return target
+
+    def replace_frame(self, project_id: str, filename: str, source_filename: Optional[str] = None) -> Dict[str, Any]:
+        target = self._frame_path(project_id, filename)
+        if not target.exists():
+            raise FileNotFoundError("目标分镜图不存在")
+        if source_filename:
+            source = self._frame_path(project_id, source_filename)
+            if source == target or not source.exists():
+                raise FileNotFoundError("可复用的分镜图不存在")
+            self.backup_frame(project_id, filename)
+            shutil.copy2(source, target)
+            return {"ok": True, "action": "copied", "source_filename": source_filename}
+        self.backup_frame(project_id, filename)
+        target.unlink()
+        return {"ok": True, "action": "deleted", "filename": filename}
+
+    def delete_frame(self, project_id: str, filename: str) -> Dict[str, Any]:
+        target = self._frame_path(project_id, filename)
+        if not target.exists():
+            raise FileNotFoundError("分镜图不存在")
+        self.backup_frame(project_id, filename)
+        target.unlink()
+        return {"ok": True, "filename": filename}
+
+    def upload_frame(self, project_id: str, filename: str, original_name: str, content: bytes) -> Dict[str, Any]:
+        target = self._frame_path(project_id, filename)
+        if target.suffix.lower() not in (".png", ".jpg", ".jpeg"):
+            raise ValueError("仅支持 PNG/JPG 分镜图")
+        if not content:
+            raise ValueError("上传图片为空")
+        try:
+            from PIL import Image
+            import io
+            with Image.open(io.BytesIO(content)) as im:
+                if im.width < 100 or im.height < 100:
+                    raise ValueError("图片尺寸过小")
+                rgb = im.convert("RGB")
+                self.backup_frame(project_id, filename) if target.exists() else None
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.suffix.lower() == ".png":
+                    rgb.save(target, format="PNG")
+                else:
+                    rgb.save(target, format="JPEG", quality=95)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"无法读取图片：{exc}")
+        return {"ok": True, "action": "uploaded", "filename": filename, "original_name": original_name}
 
     def delete_project(self, project_id: str) -> bool:
         pdir = self._project_dir(project_id)
@@ -583,7 +667,7 @@ class ProjectManager:
         if ".." in rel_path.split("/"):
             raise FileNotFoundError("Invalid relative path")
         target = (pdir / rel_path).resolve()
-        if not str(target).startswith(str(pdir)):
+        if Path(rel_path).is_absolute() or pdir not in target.parents:
             raise FileNotFoundError("Escapes project dir")
         if not target.exists() or not target.is_file():
             raise FileNotFoundError("File not found")

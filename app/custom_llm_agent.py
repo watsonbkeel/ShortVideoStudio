@@ -216,7 +216,9 @@ class CustomLLMAgent:
         project_dir: Path,
         log_cb: Callable[[str, str], None],
         job_obj: Any = None,
+        restricted: bool = False,
     ):
+        self.restricted = restricted
         self.cfg = llm_cfg
         self.project_dir = Path(project_dir).resolve()
         self.log_cb = log_cb
@@ -226,7 +228,10 @@ class CustomLLMAgent:
         p = Path(raw_path).expanduser()
         if not p.is_absolute():
             p = self.project_dir / p
-        return p.resolve()
+        p = p.resolve()
+        if self.restricted and not p.is_relative_to(self.project_dir):
+            raise PermissionError('仅允许访问当前项目')
+        return p
 
     async def _exec_tool(self, name: str, args: Dict[str, Any]) -> str:
         try:
@@ -258,6 +263,8 @@ class CustomLLMAgent:
                 return f"Directory {p} ({len(entries)} entries):\n" + "\n".join(lines)
 
             if name == "run_command":
+                if self.restricted:
+                    return 'Error: 成员工作区不允许执行任意命令，请使用项目文件工具。'
                 cmd = str(args.get("command") or "").strip()
                 if not cmd:
                     return "Error: empty command"
@@ -404,7 +411,7 @@ class CustomLLMAgent:
         payload: Dict[str, Any] = {
             "model": (self.cfg.get("model") or "").strip(),
             "messages": messages,
-            "tools": OPENAI_TOOLS,
+            "tools": [t for t in OPENAI_TOOLS if not self.restricted or t['function']['name'] != 'run_command'],
             "tool_choice": "auto",
             "max_tokens": int(self.cfg.get("max_tokens") or 16384),
         }
@@ -447,7 +454,7 @@ class CustomLLMAgent:
             "model": (self.cfg.get("model") or "").strip(),
             "system": system_prompt,
             "messages": messages,
-            "tools": ANTHROPIC_TOOLS,
+            "tools": [t for t in ANTHROPIC_TOOLS if not self.restricted or t['name'] != 'run_command'],
             "max_tokens": max_tokens,
         }
         if effort_override and effort_override in ANTHROPIC_THINKING_BUDGETS:
@@ -492,6 +499,10 @@ class CustomLLMAgent:
             f"当前项目工作目录：{self.project_dir}"
         )
 
+        if self.restricted:
+            system_prompt = ('仅在当前项目文件夹中读写项目文件。不得访问其他目录、配置或凭据，'
+                             '不能执行命令。如任务需要执行外部命令则说明限制，不能宣称已完成。'
+                             f'当前项目工作目录：{self.project_dir}')
         async with httpx.AsyncClient(timeout=300.0) as client:
             if api_format == "anthropic":
                 messages: List[Dict[str, Any]] = [{"role": "user", "content": prompt}]

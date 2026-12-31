@@ -24,12 +24,17 @@ def transcribe(samples):
             for segment in result['segments'] for w in segment.get('words', []) if w['word'].strip()]
 
 
-def pcm(path, hz):
+def pcm(path, hz, *, expect_silence=False):
     buf = subprocess.check_output([FF, '-nostdin', '-loglevel', 'error', '-i', path, '-vn', '-ac', '1',
                                    '-ar', str(hz), '-f', 'f32le', '-'], timeout=120)
     a = np.frombuffer(buf, dtype='<f4').copy()
-    if not a.size or not np.isfinite(a).all() or np.max(np.abs(a)) < .005:
-        raise ValueError('音轨为空或静音：' + Path(path).name)
+    if not a.size or not np.isfinite(a).all():
+        raise ValueError('音轨为空或无效：' + Path(path).name)
+    quiet = np.max(np.abs(a)) < .005
+    if expect_silence and not quiet:
+        raise ValueError('无口播段检测到声音，请核对音轨：' + Path(path).name)
+    if not expect_silence and quiet:
+        raise ValueError('音轨为静音：' + Path(path).name)
     return a
 
 
@@ -81,18 +86,27 @@ def speak(voice, text, target, segments=None):
     text = re.sub(r'\d{4}(?!\d)', lambda m: m[0].translate(str.maketrans('0123456789', '零一二三四五六七八九')), text)
     pieces = [s for s in (segments or re.split(r'(?<=[。！？；])', text)) if s.strip()]
     audio = []
+    seconds = []
     for part in pieces:
+        part = re.sub(r'(?<![\d.])0\.0001[%％]', '百分之零点零零，零一', part)
+        part = re.sub(r'(?<![\d.])0\.(\d+)[%％]', lambda m: '百分之零点' + m[1].translate(str.maketrans('0123456789', '零一二三四五六七八九')), part)
         part = re.sub(r'(\d{4})[—–-](\d{4})', r'\1至\2', part)
+        start = len(audio)
         if len(part) > 80:
             raise ValueError('单个分镜台词过长，请按画面边界拆分')
         for item in model.generate(text=part, ref_audio=ref, ref_text=transcript, stt_model=None,
                                    max_tokens=min(1200, max(100, len(part) * 18)), verbose=False):
             audio.append(np.asarray(item.audio).reshape(-1))
+        duration = sum(len(x) for x in audio[start:]) / model.sample_rate
+        if duration <= 0:
+            raise ValueError('分镜未生成语音')
+        seconds.append(duration)
     data = np.concatenate(audio)
     if not np.isfinite(data).all() or np.max(np.abs(data)) < .005:
         raise ValueError('语音合成无效')
     sf.write(target, data / max(1., np.max(np.abs(data)) / .95), model.sample_rate)
     mx.clear_cache()
+    return seconds
 
 
 if __name__ == '__main__':
@@ -107,9 +121,12 @@ if __name__ == '__main__':
                 voice = load_voice(job['ref'])
             path = row['wav']
             mx.random.seed(row.get('seed', 42))
-            speak(voice, row['text'], path, row.get('segments'))
+            meta['cue_seconds'] = speak(voice, row['text'], path, row.get('segments'))
             meta.update(measure(path))
-        if not row.get('probe_only'):
+        if row.get('silent'):
+            pcm(path, 16000, expect_silence=True)
+            meta['words'] = []
+        elif not row.get('probe_only'):
             meta['words'] = transcribe(pcm(path, 16000))
             if not meta['words']:
                 raise ValueError('音轨未检测到有效人声：' + Path(path).name)

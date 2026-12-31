@@ -1,6 +1,8 @@
 import asyncio
 import json
 import mimetypes
+import secrets
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -13,15 +15,13 @@ from pydantic import BaseModel
 from .agent_runner import AgentRunner
 from .assets import AssetManager
 from .auth import (
-    COOKIE_NAME,
     check_rate_limit,
     clear_login_fails,
     clear_session_cookie,
     create_session_token,
-    make_auth_dependency,
+    session_account,
     record_login_fail,
     set_session_cookie,
-    verify_session_token,
 )
 from .config import STUDIO_CODE_DIR, StudioConfigManager
 from .cos_uploader import list_cos_buckets, test_cos_connection, upload_file_to_cos
@@ -31,13 +31,83 @@ from .projects import ProjectManager
 from .weiyun import WeiyunAuthRequiredError, WeiyunUploader
 
 cfg_mgr = StudioConfigManager()
-asset_mgr = AssetManager(cfg_mgr.studio_dir, cfg_mgr.workspace_root)
-project_mgr = ProjectManager(cfg_mgr.workspace_root)
-agent_runner = AgentRunner(cfg_mgr, asset_mgr, project_mgr)
 weiyun_uploader = WeiyunUploader(cfg_mgr.studio_dir)
-require_auth = make_auth_dependency(cfg_mgr)
+
+
+def build_runner(root: Path, *, owner: bool) -> AgentRunner:
+    assets = AssetManager(root / '_studio', root, personal_seeds=owner)
+    return AgentRunner(cfg_mgr, assets, ProjectManager(root))
+
+
+runners = {'owner': build_runner(cfg_mgr.workspace_root, owner=True)}
+if cfg_mgr.member_path.is_file():
+    member_root = cfg_mgr.studio_dir / 'members' / 'member'
+    member_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if member_root.resolve() != member_root:
+        raise RuntimeError('成员目录不允许使用符号链接')
+    runners['member'] = build_runner(member_root, owner=False)
+
+# Bound by the async dependency; asyncio tasks and SSE inherit their request's
+# context. No default: an unbound request must never reach the owner's files.
+current: ContextVar[AgentRunner] = ContextVar('studio_runner')
+
+
+async def require_auth(request: Request):
+    account = session_account(cfg_mgr, request)
+    expected = request.headers.get('x-studio-account')
+    if account not in runners or (expected and expected != account):
+        raise HTTPException(401, '未登录或登录状态已改变，请重新输入密码。')
+    runner = runners[account]
+    route = request.scope['route'].path
+    if account != 'owner':
+        allowed = (route == '/api/auth/password' or (route == '/api/settings' and request.method == 'GET')
+                   or route.startswith('/api/assets') or route.startswith('/api/projects'))
+        if not allowed or route.endswith(('/actions/upload-weiyun', '/actions/upload-cos')):
+            raise HTTPException(403, '仅主账号可管理系统配置或使用主账号云存储。')
+    if 'project_id' in request.path_params:
+        try:
+            runner.project_mgr.require_project(request.path_params['project_id'])
+        except (ValueError, FileNotFoundError):
+            raise HTTPException(404, '项目不存在')
+    token = current.set(runner)
+    try:
+        yield account
+    finally:
+        current.reset(token)
+
 
 app = FastAPI(title="Short Video Studio", version="1.0.0")
+
+
+@app.middleware('http')
+async def private_responses(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith('/api/'):
+        response.headers['Cache-Control'] = 'private, no-store'
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        if '/file/' in request.url.path:
+            response.headers['Content-Security-Policy'] = "sandbox; default-src 'none'; media-src 'self'; img-src 'self'"
+    return response
+
+
+@app.on_event('startup')
+async def resume_local_dub():
+    # Explicit one-time operator request only. Never start paid video jobs on page load.
+    import os
+    project_id = os.environ.pop('STUDIO_DUB_ONCE', '')
+    if project_id:
+        startup_runner = runners['owner']
+        detail = startup_runner.project_mgr.get_project_detail(project_id)
+        if detail.get('video_mode') != 'hybrid_720p':
+            raise ValueError('仅支持续跑混合模式配音')
+        if os.environ.pop('STUDIO_REFRESH_MOTION_ONCE', '') == '1':
+            startup_runner.emit(project_id, 'INFO', '按修订分镜重建动效，按句子边界进行分组审片。', {'refresh': True})
+            startup_runner.trigger_hybrid_render(project_id, motion_only=True)
+        else:
+            startup_runner.emit(project_id, 'INFO', '继续本机配音，逐组记录审片结果，复用现有动效。', {'refresh': True})
+            startup_runner.trigger_dub(project_id)
+
+
 static_dir = STUDIO_CODE_DIR / "static"
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
@@ -89,10 +159,25 @@ class BatchRefineFramesReq(BaseModel):
     max_concurrency: int = 4
 
 
+class ReplaceFrameReq(BaseModel):
+    source_filename: Optional[str] = None
+
+
 class PlanChoiceReq(BaseModel):
     video_mode: str  # full_ai | hybrid_720p
     selected_plan_option: Optional[str] = ""
     selected_plan_title: Optional[str] = ""
+    video_model: Optional[str] = None
+    talking_model: Optional[str] = None
+
+
+class VideoGenerationReq(BaseModel):
+    model: Optional[str] = None
+
+
+class VideoModelConfigReq(BaseModel):
+    model_id: str
+    config: Dict[str, Any] = {}
 
 
 class StoryboardModeReq(BaseModel):
@@ -192,21 +277,20 @@ async def health():
 # ---------- Auth ----------
 @app.get("/api/auth/status")
 async def auth_status(request: Request):
-    tok = request.cookies.get(COOKIE_NAME)
-    secret = cfg_mgr.load().get("session_secret", "")
-    return {"authenticated": verify_session_token(tok, secret)}
+    account = session_account(cfg_mgr, request)
+    return {"authenticated": account in runners, "account": account if account in runners else None}
 
 
 @app.post("/api/auth/login")
 async def auth_login(req: LoginReq, request: Request, response: Response):
     check_rate_limit(request)
-    if not cfg_mgr.verify_password(req.password):
+    account, secret = cfg_mgr.authenticate(req.password)
+    if account not in runners:
         record_login_fail(request)
         raise HTTPException(status_code=401, detail="密码错误，请重试。")
     clear_login_fails(request)
-    token = create_session_token(cfg_mgr.load()["session_secret"])
-    set_session_cookie(response, token)
-    return {"ok": True}
+    set_session_cookie(response, create_session_token(secret))
+    return {"ok": True, "account": account}
 
 
 @app.post("/api/auth/logout")
@@ -215,21 +299,41 @@ async def auth_logout(response: Response):
     return {"ok": True}
 
 
-@app.post("/api/auth/password", dependencies=[Depends(require_auth)])
-async def change_password(req: PasswordUpdateReq, response: Response):
-    if not cfg_mgr.verify_password(req.old_password):
+@app.post("/api/auth/password")
+async def change_password(req: PasswordUpdateReq, request: Request, response: Response, account: str = Depends(require_auth)):
+    check_rate_limit(request)
+    if not cfg_mgr.matches(req.old_password, dict(cfg_mgr.accounts())[account]):
+        record_login_fail(request)
         raise HTTPException(status_code=400, detail="原密码不正确。")
     if len(req.new_password.strip()) < 4:
         raise HTTPException(status_code=400, detail="新密码至少 4 位。")
-    cfg_mgr.update_password(req.new_password.strip())
-    token = create_session_token(cfg_mgr.load()["session_secret"])
-    set_session_cookie(response, token)
+    try:
+        secret = cfg_mgr.update_password(req.new_password.strip(), account)
+    except ValueError as exc:
+        record_login_fail(request)
+        raise HTTPException(400, str(exc))
+    clear_login_fails(request)
+    set_session_cookie(response, create_session_token(secret))
     return {"ok": True}
 
 
 # ---------- Settings & Models ----------
-@app.get("/api/settings", dependencies=[Depends(require_auth)])
-async def get_settings():
+@app.get("/api/settings")
+async def get_settings(account: str = Depends(require_auth)):
+    if account != 'owner':
+        cfg = cfg_mgr.load()
+        providers = cfg_mgr.load_skill_config()
+        models = (providers.get('video_provider') or {}).get('models') or {}
+        strategy = cfg.get('default_video_strategy') or {}
+        orch = cfg.get('llm_orchestrator') or {}
+        return {
+            'default_agent_model': cfg.get('default_agent_model'),
+            'agy_models': cfg_mgr.list_agy_models(),
+            'llm_orchestrator': {k: orch.get(k) for k in ('provider', 'model', 'agy_effort')},
+            'default_video_strategy': {k: strategy.get(k) for k in ('job_model', 'sec_model')},
+            'image_provider': {'default_model': (providers.get('image_provider') or {}).get('default_model')},
+            'video_provider': {'models': {key: {'recommended_for': (m or {}).get('recommended_for')} for key, m in models.items()}},
+        }
     return {
         **cfg_mgr.get_public_settings(),
         "agy_models": cfg_mgr.list_agy_models(),
@@ -359,6 +463,32 @@ async def test_custom_llm(req: TestCustomLLMReq):
         raise HTTPException(status_code=400, detail=f"自配大模型测试失败：{e}")
 
 
+@app.put("/api/settings/video-models/{model_id}", dependencies=[Depends(require_auth)])
+async def update_video_model_config(model_id: str, req: VideoModelConfigReq):
+    model_id = model_id.strip()
+    if not model_id or model_id != req.model_id.strip():
+        raise HTTPException(status_code=400, detail="模型 ID 不合法或不一致")
+    sc = cfg_mgr.load_skill_config()
+    vp = sc.setdefault("video_provider", {})
+    models = vp.setdefault("models", {})
+    current = dict(models.get(model_id) or {})
+    current.update(req.config or {})
+    models[model_id] = current
+    cfg_mgr.save_skill_config(sc)
+    return {"ok": True, "model_id": model_id, "config": current}
+
+
+@app.delete("/api/settings/video-models/{model_id}", dependencies=[Depends(require_auth)])
+async def delete_video_model_config(model_id: str):
+    sc = cfg_mgr.load_skill_config()
+    models = (sc.get("video_provider") or {}).get("models") or {}
+    if model_id not in models:
+        raise HTTPException(status_code=404, detail="模型不存在")
+    del models[model_id]
+    cfg_mgr.save_skill_config(sc)
+    return {"ok": True, "model_id": model_id}
+
+
 @app.post("/api/settings/test-video-models", dependencies=[Depends(require_auth)])
 async def fetch_live_video_models():
     sc = cfg_mgr.load_skill_config()
@@ -377,7 +507,7 @@ async def fetch_live_video_models():
 # ---------- Assets (Avatars / Outfits / Voices / Evidence) ----------
 @app.get("/api/assets", dependencies=[Depends(require_auth)])
 async def list_assets():
-    return asset_mgr.list_all()
+    return current.get().asset_mgr.list_all()
 
 
 @app.post("/api/assets/upload", dependencies=[Depends(require_auth)])
@@ -391,24 +521,24 @@ async def upload_asset(
     content = await file.read()
     if len(content) > 50 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="单个素材文件不能超过 50MB")
-    return asset_mgr.add_file_asset(
-        category=category,
-        name=name or (file.filename or "未命名素材"),
-        orig_filename=file.filename or "asset.png",
-        content=content,
-        description=description,
-        is_default=is_default,
-    )
+    try:
+        return current.get().asset_mgr.add_file_asset(
+            category=category, name=name or (file.filename or '未命名素材'),
+            orig_filename=file.filename or 'asset.png', content=content,
+            description=description, is_default=is_default,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 @app.post("/api/assets/outfits/text", dependencies=[Depends(require_auth)])
 async def add_text_outfit(req: TextOutfitReq):
-    return asset_mgr.add_text_outfit(req.name, req.description)
+    return current.get().asset_mgr.add_text_outfit(req.name, req.description)
 
 
 @app.post("/api/assets/{category}/{item_id}/default", dependencies=[Depends(require_auth)])
 async def set_default_asset(category: str, item_id: str):
-    ok = asset_mgr.set_default(category, item_id)
+    ok = current.get().asset_mgr.set_default(category, item_id)
     if not ok:
         raise HTTPException(status_code=404, detail="素材不存在")
     return {"ok": True}
@@ -416,7 +546,7 @@ async def set_default_asset(category: str, item_id: str):
 
 @app.delete("/api/assets/{category}/{item_id}", dependencies=[Depends(require_auth)])
 async def delete_asset(category: str, item_id: str):
-    ok = asset_mgr.delete_asset(category, item_id)
+    ok = current.get().asset_mgr.delete_asset(category, item_id)
     if not ok:
         raise HTTPException(status_code=404, detail="素材不存在")
     return {"ok": True}
@@ -425,7 +555,7 @@ async def delete_asset(category: str, item_id: str):
 @app.get("/api/assets/file/{category}/{filename}", dependencies=[Depends(require_auth)])
 async def serve_asset_file(category: str, filename: str):
     try:
-        p = asset_mgr.resolve_file(category, filename)
+        p = current.get().asset_mgr.resolve_file(category, filename)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="文件不存在")
     return FileResponse(p)
@@ -434,48 +564,56 @@ async def serve_asset_file(category: str, filename: str):
 # ---------- Projects ----------
 @app.get("/api/projects", dependencies=[Depends(require_auth)])
 async def list_projects():
-    items = project_mgr.list_projects()
+    items = current.get().project_mgr.list_projects()
     for it in items:
-        it["job"] = agent_runner.get_job_status(it["id"])
+        it["job"] = current.get().get_job_status(it["id"])
     return {"projects": items}
 
 
 @app.post("/api/projects", dependencies=[Depends(require_auth)])
 async def create_project(req: CreateProjectReq):
     try:
-        detail = project_mgr.create_project(req.model_dump())
+        data = req.model_dump()
+        runner = current.get()
+        if runner.restricted:
+            for field, category in [('voice_id', 'voices'), ('avatar_id', 'avatars')]:
+                if not runner.asset_mgr.get_item(category, data.get(field)):
+                    data[field] = None
+        elif not data.get('voice_id'):
+            data['voice_id'] = 'voice_real_5s'
+        detail = runner.project_mgr.create_project(data)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"创建项目文件夹失败：{e}")
     if req.auto_start_plan and req.script.strip():
         try:
-            agent_runner.trigger_plan(detail["id"])
+            current.get().trigger_plan(detail["id"])
         except Exception as e:
-            agent_runner.emit(detail["id"], "ERROR", f"自动启动策划任务失败：{e}")
-    detail["job"] = agent_runner.get_job_status(detail["id"])
+            current.get().emit(detail["id"], "ERROR", f"自动启动策划任务失败：{e}")
+    detail["job"] = current.get().get_job_status(detail["id"])
     return detail
 
 
 @app.get("/api/projects/{project_id}", dependencies=[Depends(require_auth)])
 async def get_project(project_id: str):
     try:
-        detail = project_mgr.get_project_detail(project_id)
+        detail = current.get().project_mgr.get_project_detail(project_id)
     except (FileNotFoundError, ValueError):
         raise HTTPException(status_code=404, detail="项目不存在")
     from .hybrid_voice import display_voice, FOLDER, model_name
-    voice = asset_mgr.get_item('voices', detail.get('voice_id'))
+    voice = current.get().asset_mgr.get_item('voices', detail.get('voice_id'))
     ref = Path(voice['abs_path']) if voice and voice.get('abs_path') else None
     hybrid = detail['hybrid']
-    display_voice(project_mgr._project_dir(project_id) / FOLDER, project_id, hybrid['blocks'], hybrid['clips'], detail.get('voice_id'), ref)
+    display_voice(current.get().project_mgr._project_dir(project_id) / FOLDER, project_id, hybrid['blocks'], hybrid['clips'], detail.get('voice_id'), ref)
     hybrid['review_model'] = model_name(cfg_mgr.load(), detail)
-    detail["job"] = agent_runner.get_job_status(project_id)
-    detail["logs"] = agent_runner.recent_logs(project_id, limit=100)
+    detail["job"] = current.get().get_job_status(project_id)
+    detail["logs"] = current.get().recent_logs(project_id, limit=100)
     return detail
 
 
 @app.delete("/api/projects/{project_id}", dependencies=[Depends(require_auth)])
 async def delete_project(project_id: str):
-    await agent_runner.cancel_job(project_id)
-    ok = project_mgr.delete_project(project_id)
+    await current.get().cancel_job(project_id)
+    ok = current.get().project_mgr.delete_project(project_id)
     if not ok:
         raise HTTPException(status_code=404, detail="项目不存在")
     return {"ok": True}
@@ -484,7 +622,7 @@ async def delete_project(project_id: str):
 @app.get("/api/projects/{project_id}/file/{rel_path:path}", dependencies=[Depends(require_auth)])
 async def serve_project_file(project_id: str, rel_path: str, download: bool = False):
     try:
-        p = project_mgr.resolve_project_file(project_id, rel_path)
+        p = current.get().project_mgr.resolve_project_file(project_id, rel_path)
     except (FileNotFoundError, ValueError):
         raise HTTPException(status_code=404, detail="文件不存在")
     media_type, _ = mimetypes.guess_type(str(p))
@@ -498,14 +636,18 @@ async def serve_project_file(project_id: str, rel_path: str, download: bool = Fa
 async def update_plan_choice(project_id: str, req: PlanChoiceReq):
     if req.video_mode not in ("full_ai", "hybrid_720p"):
         raise HTTPException(status_code=400, detail="无效的视频出片模式，应为 full_ai 或 hybrid_720p")
-    meta = project_mgr.load_meta(project_id)
+    meta = current.get().project_mgr.load_meta(project_id)
     meta["video_mode"] = req.video_mode
     meta["selected_plan_option"] = (req.selected_plan_option or "").strip()
     meta["selected_plan_title"] = (req.selected_plan_title or "").strip()
-    project_mgr.save_meta(project_id, meta)
+    if req.video_model is not None:
+        meta.setdefault("video_strategy", {})["video_model"] = req.video_model.strip()
+    if req.talking_model is not None:
+        meta.setdefault("video_strategy", {})["talking_model"] = req.talking_model.strip()
+    current.get().project_mgr.save_meta(project_id, meta)
     mode_cn = "极省混合 720P（仅真人口播走 AI）" if req.video_mode == "hybrid_720p" else "全片 AI 视频模型直出"
     label = meta["selected_plan_title"] or mode_cn
-    agent_runner.emit(project_id, "INFO", f"已选定视频制作方案：{label}（模式：{mode_cn}）")
+    current.get().emit(project_id, "INFO", f"已选定视频制作方案：{label}（模式：{mode_cn}）")
     return {
         "ok": True,
         "video_mode": meta["video_mode"],
@@ -517,7 +659,7 @@ async def update_plan_choice(project_id: str, req: PlanChoiceReq):
 @app.post("/api/projects/{project_id}/actions/plan", dependencies=[Depends(require_auth)])
 async def action_plan(project_id: str, req: FeedbackReq):
     try:
-        return agent_runner.trigger_plan(project_id, req.feedback)
+        return current.get().trigger_plan(project_id, req.feedback)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -525,7 +667,7 @@ async def action_plan(project_id: str, req: FeedbackReq):
 @app.post("/api/projects/{project_id}/actions/anchor", dependencies=[Depends(require_auth)])
 async def action_anchor(project_id: str, req: FeedbackReq):
     try:
-        return agent_runner.trigger_anchor(project_id, req.feedback)
+        return current.get().trigger_anchor(project_id, req.feedback)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -534,18 +676,18 @@ async def action_anchor(project_id: str, req: FeedbackReq):
 async def update_storyboard_mode(project_id: str, req: StoryboardModeReq):
     if req.storyboard_grid_mode not in ("grid_4in1", "single"):
         raise HTTPException(status_code=400, detail="无效的分镜生图模式，应为 grid_4in1 或 single")
-    meta = project_mgr.load_meta(project_id)
+    meta = current.get().project_mgr.load_meta(project_id)
     meta["storyboard_grid_mode"] = req.storyboard_grid_mode
-    project_mgr.save_meta(project_id, meta)
+    current.get().project_mgr.save_meta(project_id, meta)
     cn = "4合1 省钱四宫格自动切图（720×1280）" if req.storyboard_grid_mode == "grid_4in1" else "逐帧单张高清（1152×2048）"
-    agent_runner.emit(project_id, "INFO", f"分镜生图模式已切换为：{cn}")
+    current.get().emit(project_id, "INFO", f"分镜生图模式已切换为：{cn}")
     return {"ok": True, "storyboard_grid_mode": req.storyboard_grid_mode}
 
 
 @app.post("/api/projects/{project_id}/actions/storyboard", dependencies=[Depends(require_auth)])
 async def action_storyboard(project_id: str):
     try:
-        return agent_runner.trigger_storyboard_batch(project_id)
+        return current.get().trigger_storyboard_batch(project_id)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -556,7 +698,7 @@ async def action_batch_refine_frames(project_id: str, req: BatchRefineFramesReq)
     if not valid_items:
         raise HTTPException(status_code=400, detail="请至少选择一张分镜图并填写对应的修改意见。")
     try:
-        return agent_runner.trigger_batch_refine_frames(project_id, valid_items, req.max_concurrency)
+        return current.get().trigger_batch_refine_frames(project_id, valid_items, req.max_concurrency)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -566,7 +708,7 @@ async def action_refine_frame(project_id: str, filename: str, req: FeedbackReq):
     if not req.feedback.strip():
         raise HTTPException(status_code=400, detail="请填写针对该帧的具体修改意见。")
     try:
-        return agent_runner.trigger_refine_frame(
+        return current.get().trigger_refine_frame(
             project_id, filename, req.feedback.strip(), req.ref_override, req.use_agent
         )
     except Exception as e:
@@ -575,17 +717,44 @@ async def action_refine_frame(project_id: str, filename: str, req: FeedbackReq):
 
 @app.post("/api/projects/{project_id}/frames/{filename}/rollback", dependencies=[Depends(require_auth)])
 async def action_rollback_frame(project_id: str, filename: str, req: RollbackReq):
-    ok = project_mgr.rollback_frame(project_id, filename, req.history_filename)
+    ok = current.get().project_mgr.rollback_frame(project_id, filename, req.history_filename)
     if not ok:
         raise HTTPException(status_code=404, detail="历史版本不存在")
-    agent_runner.emit(project_id, "INFO", f"已将 {filename} 回滚至历史版本 {req.history_filename}", {"refresh": True})
+    current.get().emit(project_id, "INFO", f"已将 {filename} 回滚至历史版本 {req.history_filename}", {"refresh": True})
     return {"ok": True}
 
 
-@app.post("/api/projects/{project_id}/actions/videos", dependencies=[Depends(require_auth)])
-async def action_videos(project_id: str):
+@app.post("/api/projects/{project_id}/frames/{filename}/replace", dependencies=[Depends(require_auth)])
+async def action_replace_frame(project_id: str, filename: str, req: ReplaceFrameReq):
     try:
-        return agent_runner.trigger_videos(project_id)
+        return current.get().project_mgr.replace_frame(project_id, filename, req.source_filename)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/frames/{filename}/upload", dependencies=[Depends(require_auth)])
+async def upload_replacement_frame(project_id: str, filename: str, file: UploadFile = File(...)):
+    content = await file.read()
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="分镜图片不能超过 20MB")
+    try:
+        return current.get().project_mgr.upload_frame(project_id, filename, file.filename or filename, content)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/projects/{project_id}/frames/{filename}", dependencies=[Depends(require_auth)])
+async def delete_frame(project_id: str, filename: str):
+    try:
+        return current.get().project_mgr.delete_frame(project_id, filename)
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/actions/videos", dependencies=[Depends(require_auth)])
+async def action_videos(project_id: str, req: Optional[VideoGenerationReq] = None):
+    try:
+        return current.get().trigger_videos(project_id, req.model if req else None)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -595,7 +764,7 @@ async def action_refine_segment(project_id: str, segment_name: str, req: RefineS
     if not req.feedback.strip():
         raise HTTPException(status_code=400, detail="请填写针对该视频分段的具体修改意见。")
     try:
-        return agent_runner.trigger_refine_segment(
+        return current.get().trigger_refine_segment(
             project_id, segment_name, req.feedback.strip(), req.model_override, req.patch_mode
         )
     except Exception as e:
@@ -613,31 +782,33 @@ async def _do_weiyun_upload(project_id: str, final_file: Path):
         folder_path=folder_path,
         extract_code=extract_code,
         upload_name=upload_name,
-        log_cb=lambda m: agent_runner.emit(project_id, "INFO", f"[微云] {m}"),
+        log_cb=lambda m: current.get().emit(project_id, "INFO", f"[微云] {m}"),
     )
-    meta = project_mgr.load_meta(project_id)
+    meta = current.get().project_mgr.load_meta(project_id)
     meta["weiyun"] = res
-    project_mgr.save_meta(project_id, meta)
+    current.get().project_mgr.save_meta(project_id, meta)
 
 
 @app.post("/api/projects/{project_id}/actions/merge", dependencies=[Depends(require_auth)])
 async def action_merge(project_id: str, req: MergeReq):
+    if req.auto_upload_weiyun and current.get().restricted:
+        raise HTTPException(403, '仅主账号可使用云存储。')
     try:
         # Merge and Weiyun upload are now decoupled by default so Weiyun issues never block local MP4 creation/download
         cb = (lambda fp: _do_weiyun_upload(project_id, fp)) if req.auto_upload_weiyun else None
-        return agent_runner.trigger_merge_final(project_id, req.segment_rel_paths, auto_upload_callback=cb)
+        return current.get().trigger_merge_final(project_id, req.segment_rel_paths, auto_upload_callback=cb)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
 
 @app.post("/api/projects/{project_id}/actions/upload-cos", dependencies=[Depends(require_auth)])
 async def action_upload_cos(project_id: str, rel_path: Optional[str] = None):
-    detail = project_mgr.get_project_detail(project_id)
+    detail = current.get().project_mgr.get_project_detail(project_id)
     finals = detail["videos"]["finals"]
     target_rel = rel_path or (finals[0]["rel_path"] if finals else None)
     if not target_rel:
         raise HTTPException(status_code=400, detail="当前项目尚无完整成片可上传，请先合并本地成片。")
-    final_file = project_mgr.resolve_project_file(project_id, target_rel)
+    final_file = current.get().project_mgr.resolve_project_file(project_id, target_rel)
     cos_cfg = {**cfg_mgr._default_cos_config(), **(cfg_mgr.load().get("cos") or {})}
     if not (cos_cfg.get("secret_id") and cos_cfg.get("secret_key") and cos_cfg.get("region") and cos_cfg.get("bucket")):
         raise HTTPException(status_code=400, detail="尚未配置腾讯云 COS（请先在「模型与云存储配置」填写 SecretId、SecretKey、地域和 Bucket）。")
@@ -652,7 +823,7 @@ async def action_upload_cos(project_id: str, rel_path: Optional[str] = None):
                 last_pct = pct
                 mb_sent = round(sent / (1024 * 1024), 1)
                 mb_tot = round(total / (1024 * 1024), 1)
-                agent_runner.update_progress(
+                current.get().update_progress(
                     project_id,
                     job,
                     pct,
@@ -665,51 +836,51 @@ async def action_upload_cos(project_id: str, rel_path: Optional[str] = None):
             cos_cfg=cos_cfg,
             local_file=final_file,
             object_name=obj_name,
-            log_cb=lambda m: agent_runner.emit(project_id, "INFO", f"[腾讯云COS] {m}"),
+            log_cb=lambda m: current.get().emit(project_id, "INFO", f"[腾讯云COS] {m}"),
             progress_cb=_on_prog,
         )
         res["rel_path"] = target_rel
-        meta = project_mgr.load_meta(project_id)
+        meta = current.get().project_mgr.load_meta(project_id)
         meta["cos"] = res
         cos_files = dict(meta.get("cos_files") or {})
         cos_files[target_rel] = res
         meta["cos_files"] = cos_files
-        project_mgr.save_meta(project_id, meta)
+        current.get().project_mgr.save_meta(project_id, meta)
 
     try:
-        return agent_runner._start_bg(project_id, "上传成片至腾讯云 COS", _cos_upload_job)
+        return current.get()._start_bg(project_id, "上传成片至腾讯云 COS", _cos_upload_job)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
 
 @app.post("/api/projects/{project_id}/actions/upload-weiyun", dependencies=[Depends(require_auth)])
 async def action_upload_weiyun(project_id: str, rel_path: Optional[str] = None):
-    detail = project_mgr.get_project_detail(project_id)
+    detail = current.get().project_mgr.get_project_detail(project_id)
     finals = detail["videos"]["finals"]
     target_rel = rel_path or (finals[0]["rel_path"] if finals else None)
     if not target_rel:
         raise HTTPException(status_code=400, detail="当前项目尚无完整成片可上传，请先合并成片。")
-    final_file = project_mgr.resolve_project_file(project_id, target_rel)
+    final_file = current.get().project_mgr.resolve_project_file(project_id, target_rel)
 
     async def _upload_job(_job):
         await _do_weiyun_upload(project_id, final_file)
 
     try:
-        return agent_runner._start_bg(project_id, "上传腾讯微云并生成提取码链接", _upload_job)
+        return current.get()._start_bg(project_id, "上传腾讯微云并生成提取码链接", _upload_job)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
 
 @app.post("/api/projects/{project_id}/actions/cancel", dependencies=[Depends(require_auth)])
 async def action_cancel(project_id: str):
-    ok = await agent_runner.cancel_job(project_id)
+    ok = await current.get().cancel_job(project_id)
     return {"cancelled": ok}
 
 
 # ---------- Step 6: Multi-Platform Publishing (Xiaohongshu / WeChat Channels / Douyin) & Covers ----------
 @app.put("/api/projects/{project_id}/publish", dependencies=[Depends(require_auth)])
 async def update_publish(project_id: str, req: PublishUpdateReq):
-    meta = project_mgr.load_meta(project_id)
+    meta = current.get().project_mgr.load_meta(project_id)
     pub = meta["publish"]
     if req.selected_cover is not None:
         pub["selected_cover"] = req.selected_cover
@@ -720,14 +891,14 @@ async def update_publish(project_id: str, req: PublishUpdateReq):
             if pk in pub["platforms"] and isinstance(pv, dict):
                 pub["platforms"][pk].update(pv)
     meta["publish"] = pub
-    project_mgr.save_meta(project_id, meta)
+    current.get().project_mgr.save_meta(project_id, meta)
     return {"ok": True, "publish": pub}
 
 
 @app.post("/api/projects/{project_id}/actions/publish-copy", dependencies=[Depends(require_auth)])
 async def action_publish_copy(project_id: str, req: FeedbackReq):
     try:
-        return agent_runner.trigger_publish_copy(project_id, req.feedback)
+        return current.get().trigger_publish_copy(project_id, req.feedback)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
@@ -735,7 +906,7 @@ async def action_publish_copy(project_id: str, req: FeedbackReq):
 @app.post("/api/projects/{project_id}/actions/generate-covers", dependencies=[Depends(require_auth)])
 async def action_generate_covers(project_id: str, req: GenerateCoversReq):
     try:
-        return agent_runner.trigger_generate_covers(
+        return current.get().trigger_generate_covers(
             project_id, req.hook_text, req.no_person, req.count, req.style_ref_id
         )
     except Exception as e:
@@ -747,29 +918,39 @@ async def action_refine_cover(project_id: str, req: RefineCoverReq):
     if not req.feedback.strip():
         raise HTTPException(status_code=400, detail="请填写封面修改意见。")
     try:
-        return agent_runner.trigger_refine_cover(project_id, req.rel_path, req.feedback.strip())
+        return current.get().trigger_refine_cover(project_id, req.rel_path, req.feedback.strip())
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
 
 @app.post("/api/projects/{project_id}/covers/upload", dependencies=[Depends(require_auth)])
 async def upload_custom_cover(project_id: str, file: UploadFile = File(...)):
-    pdir = project_mgr._project_dir(project_id)
+    pdir = current.get().project_mgr._project_dir(project_id)
     cdir = pdir / "封面"
     cdir.mkdir(parents=True, exist_ok=True)
-    fname = file.filename or "custom_cover.png"
+    fname = file.filename or 'custom_cover.png'
+    if (Path(fname).name != fname or '\\' in fname or cdir.is_symlink()
+            or Path(fname).suffix.lower() not in {'.png', '.jpg', '.jpeg', '.webp'}):
+        raise HTTPException(400, '请上传 PNG、JPG 或 WebP 格式的封面')
     dst = cdir / fname
-    dst.write_bytes(await file.read())
-    meta = project_mgr.load_meta(project_id)
+    if dst.exists() or dst.is_symlink():
+        dst = cdir / f'{dst.stem}_{secrets.token_hex(5)}{dst.suffix}'
+        fname = dst.name
+    content = await file.read(50 * 1024 * 1024 + 1)
+    if not content or len(content) > 50 * 1024 * 1024:
+        raise HTTPException(400, '请上传不超过 50 MB 的封面图片')
+    with dst.open('xb') as output:
+        output.write(content)
+    meta = current.get().project_mgr.load_meta(project_id)
     meta["publish"]["selected_cover"] = f"封面/{fname}"
-    project_mgr.save_meta(project_id, meta)
+    current.get().project_mgr.save_meta(project_id, meta)
     return {"ok": True, "rel_path": f"封面/{fname}"}
 
 
 # ---------- Hybrid 720P Mode (Talking AI + Code Motion + Jianying Export) ----------
 @app.put("/api/projects/{project_id}/frame-modes", dependencies=[Depends(require_auth)])
 async def update_frame_modes(project_id: str, req: FrameModesReq):
-    meta = project_mgr.load_meta(project_id)
+    meta = current.get().project_mgr.load_meta(project_id)
     fm = dict(meta.get("frame_modes") or {})
     if any(v in ('motion', 'talking') and v != fm.get(k) for k,v in req.frame_modes.items()):
         # Overrides are keyed by block number and cannot be reused after regrouping.
@@ -781,34 +962,34 @@ async def update_frame_modes(project_id: str, req: FrameModesReq):
     meta["frame_modes"] = fm
     if req.video_mode in ("hybrid_720p", "full_ai"):
         meta["video_mode"] = req.video_mode
-    project_mgr.save_meta(project_id, meta)
-    detail = project_mgr.get_project_detail(project_id)
+    current.get().project_mgr.save_meta(project_id, meta)
+    detail = current.get().project_mgr.get_project_detail(project_id)
     return {"ok": True, "hybrid": detail["hybrid"], "frame_modes": detail["frame_modes"]}
 
 
 @app.put('/api/projects/{project_id}/hybrid/voice', dependencies=[Depends(require_auth)])
 async def save_hybrid_voice(project_id: str, req: VoiceChoiceReq):
     from .hybrid_voice import get_ref
-    if agent_runner.get_job_status(project_id).get('status') == 'running':
+    if current.get().get_job_status(project_id).get('status') == 'running':
         raise HTTPException(status_code=409, detail='请等当前任务结束再修改音色')
     try:
-        get_ref(asset_mgr, req.voice_id)
+        get_ref(current.get().asset_mgr, req.voice_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    d = project_mgr.get_project_detail(project_id)
+    d = current.get().project_mgr.get_project_detail(project_id)
     keys = {str(b['block_index']) for b in d['hybrid']['blocks'] if b['mode']=='motion'}
     if any(k not in keys or len(s)>1000 for k,s in req.motion_lines.items()):
         raise HTTPException(status_code=400, detail='时间轴已变化或台词过长')
-    meta = project_mgr.load_meta(project_id)
+    meta = current.get().project_mgr.load_meta(project_id)
     meta.update(voice_id=req.voice_id, motion_lines={k:s.strip() for k,s in req.motion_lines.items() if s.strip()})
-    project_mgr.save_meta(project_id, meta)
+    current.get().project_mgr.save_meta(project_id, meta)
     return {'ok':True}
 
 
 @app.post('/api/projects/{project_id}/actions/hybrid-dub', dependencies=[Depends(require_auth)])
 async def action_dub(project_id: str, block_index: Optional[int] = None):
     try:
-        return agent_runner.trigger_dub(project_id, block_index)
+        return current.get().trigger_dub(project_id, block_index)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
@@ -816,27 +997,27 @@ async def action_dub(project_id: str, block_index: Optional[int] = None):
 @app.post("/api/projects/{project_id}/actions/hybrid-render", dependencies=[Depends(require_auth)])
 async def action_hybrid_render(project_id: str, req: HybridRenderReq):
     try:
-        return agent_runner.trigger_hybrid_render(project_id, req.motion_only, req.sec_per_frame, req.motion_style)
+        return current.get().trigger_hybrid_render(project_id, req.motion_only, req.sec_per_frame, req.motion_style)
     except Exception as e:
         raise HTTPException(status_code=409, detail=str(e))
 
 
 @app.post("/api/projects/{project_id}/actions/export-jianying", dependencies=[Depends(require_auth)])
 async def action_export_jianying(project_id: str):
-    detail = project_mgr.get_project_detail(project_id)
-    pdir = project_mgr._project_dir(project_id)
+    detail = current.get().project_mgr.get_project_detail(project_id)
+    pdir = current.get().project_mgr._project_dir(project_id)
     sel_cov = (detail.get("publish") or {}).get("selected_cover")
     cov_path = None
     if sel_cov:
         try:
-            cov_path = project_mgr.resolve_project_file(project_id, sel_cov)
+            cov_path = current.get().project_mgr.resolve_project_file(project_id, sel_cov)
         except Exception:
             cov_path = None
     from .hybrid_voice import get_ref, published, FOLDER
     hdir = pdir / FOLDER
     for b in detail['hybrid']['blocks']:
         if b['mode']=='motion' and (hdir / '_voice').exists():
-            ref = get_ref(asset_mgr, detail.get('voice_id'))
+            ref = get_ref(current.get().asset_mgr, detail.get('voice_id'))
             b['dubbed_path'] = published(hdir,b,detail['voice_id'],ref,hdir / b['output_filename'])
             if not b['dubbed_path'] and b['output_filename'] not in detail.get('manual_audio', {}):
                 raise HTTPException(status_code=409, detail='尚有未校准的动效段，请先完成配音检查')
@@ -852,24 +1033,29 @@ async def mux_hybrid_audio(
 ):
     cfg = cfg_mgr.load()
     ffmpeg = cfg.get("ffmpeg_bin", "/Users/watson/.local/bin/ffmpeg")
-    video_mp4 = project_mgr.resolve_project_file(project_id, rel_path)
-    tmp_audio = video_mp4.parent / f"_user_audio_{file.filename or 'rec.mp3'}"
-    tmp_audio.write_bytes(await file.read())
+    video_mp4 = current.get().project_mgr.resolve_project_file(project_id, rel_path)
+    suffix = Path(file.filename or 'rec.mp3').suffix.lower()
+    if video_mp4.suffix.lower() != '.mp4' or suffix not in {'.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg', '.webm', '.aiff'}:
+        raise HTTPException(400, '请选择视频片段和有效的音频文件')
+    tmp_audio = video_mp4.parent / f'_user_audio_{secrets.token_hex(10)}{suffix}'
+    with tmp_audio.open('xb') as output:
+        output.write(await file.read())
     try:
         await mux_custom_audio_onto_clip(ffmpeg, video_mp4, tmp_audio, video_mp4)
-        meta = project_mgr.load_meta(project_id)
+        meta = current.get().project_mgr.load_meta(project_id)
         meta.setdefault('manual_audio', {})[video_mp4.name] = video_mp4.stat().st_mtime_ns
-        project_mgr.save_meta(project_id, meta)
+        current.get().project_mgr.save_meta(project_id, meta)
     finally:
         tmp_audio.unlink(missing_ok=True)
-    agent_runner.emit(project_id, "INFO", f"已将自录音频合入 720P 动效段：{video_mp4.name}", {"refresh": True})
+    current.get().emit(project_id, "INFO", f"已将自录音频合入 720P 动效段：{video_mp4.name}", {"refresh": True})
     return {"ok": True}
 
 
 # ---------- Live SSE Stream ----------
 @app.get("/api/projects/{project_id}/events", dependencies=[Depends(require_auth)])
 async def project_events(project_id: str, request: Request):
-    q = agent_runner.subscribe(project_id)
+    runner = current.get()
+    q = runner.subscribe(project_id)
 
     async def gen():
         try:
@@ -883,7 +1069,7 @@ async def project_events(project_id: str, request: Request):
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
         finally:
-            agent_runner.unsubscribe(project_id, q)
+            runner.unsubscribe(project_id, q)
 
     return StreamingResponse(
         gen(),

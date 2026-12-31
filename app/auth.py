@@ -5,7 +5,7 @@ import time
 from collections import defaultdict
 from typing import Dict, List, Optional
 
-from fastapi import Cookie, HTTPException, Request, Response
+from fastapi import HTTPException, Request, Response
 
 from .config import StudioConfigManager
 
@@ -89,11 +89,13 @@ def clear_session_cookie(response: Response) -> None:
     response.delete_cookie(key=COOKIE_NAME, path="/")
 
 
-def make_auth_dependency(cfg_mgr: StudioConfigManager):
-    def require_auth(svs_session: Optional[str] = Cookie(default=None)):
-        secret = cfg_mgr.load().get("session_secret", "")
-        if not verify_session_token(svs_session, secret):
-            raise HTTPException(status_code=401, detail="未登录或登录已过期，请重新输入密码。")
-        return True
-
-    return require_auth
+def session_account(cfg_mgr: StudioConfigManager, request: Request) -> Optional[str]:
+    # Separate signing keys preserve legacy owner sessions and bind each cookie
+    # to exactly one account, without trusting any client-provided user ID.
+    token = request.cookies.get(COOKIE_NAME)
+    if not token or len(token) > 160 or not token.isascii():
+        return None
+    for name, cfg in cfg_mgr.accounts():
+        if verify_session_token(token, cfg.get("session_secret", "")):
+            return name
+    return None

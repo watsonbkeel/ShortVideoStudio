@@ -4,6 +4,7 @@ import math
 import re
 import shutil
 import zipfile
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -16,6 +17,7 @@ def compute_hybrid_blocks(
     sec_per_frame: float = 2.0,
     job_price: float = 6.0,
     sec_price: float = 0.32,
+    block_durations: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Group consecutive storyboard frames into numbered talking / motion blocks and compute optimal cost."""
     blocks: List[Dict[str, Any]] = []
@@ -39,6 +41,12 @@ def compute_hybrid_blocks(
 
     for b in blocks:
         dur = round(len(b["frames"]) * sec_per_frame, 1)
+        # A plan can pin a specific span without shifting subsequent blocks after edits.
+        span = b['mode'] + ':' + b['frames'][0]['filename'] + ':' + b['frames'][-1]['filename']
+        locked = (block_durations or {}).get(span)
+        if isinstance(locked, (int, float)) and len(b['frames']) * .5 <= locked <= len(b['frames']) * 30:
+            dur = float(locked)
+            b['duration_locked'] = True
         b["duration_sec"] = dur
         b["frame_count"] = len(b["frames"])
         b["start_label"] = b["frames"][0]["time_label"]
@@ -209,7 +217,7 @@ def _render_motion_sync(
         "-map", "0:v:0", "-map", "1:a:0", "-shortest",
         "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p", "-r", str(fps),
         "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
-        "-movflags", "+faststart",
+        "-movflags", "+faststart", "-f", "mp4",
         str(output_mp4),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -292,15 +300,18 @@ async def render_motion_block_720p(
     if log_cb:
         log_cb(f"采用【{style_cn}】引擎渲染 {len(frame_paths)} 帧 → {output_mp4.name} (720×1280 @ 24fps)")
 
+    # Keep the last complete MP4 readable until FFmpeg finishes writing the new one.
+    pending = output_mp4.with_name('.render-' + uuid.uuid4().hex + '.partial')
     await asyncio.to_thread(
         _render_motion_sync,
         ffmpeg_bin,
         frame_paths,
-        output_mp4,
+        pending,
         sec_per_frame,
         motion_style,
         fade_sec,
     )
+    pending.replace(output_mp4)
     return output_mp4
 
 
@@ -413,6 +424,50 @@ async def mux_custom_audio_onto_clip(
     return output_mp4
 
 
+async def prepend_cover_frame(
+    ffmpeg_bin: str,
+    cover_path: Path,
+    video_path: Path,
+    output_path: Path,
+    duration: float = 2.0,
+) -> Path:
+    """Prepend the selected cover as a short first-frame segment without altering source video."""
+    if not cover_path.is_file():
+        raise FileNotFoundError('主封面文件不存在：%s' % cover_path)
+    if not video_path.is_file():
+        raise FileNotFoundError('待加封面的成片不存在：%s' % video_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cover_clip = output_path.with_name('.cover-' + uuid.uuid4().hex + '.mp4')
+    concat_file = output_path.with_name('.cover-concat-' + uuid.uuid4().hex + '.txt')
+    try:
+        p_cover = await asyncio.create_subprocess_exec(
+            ffmpeg_bin, '-hide_banner', '-y', '-loop', '1', '-i', str(cover_path),
+            '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', str(duration),
+            '-vf', 'scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p',
+            '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'libx264', '-crf', '17', '-preset', 'fast',
+            '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k', '-movflags', '+faststart', str(cover_clip),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await p_cover.communicate()
+        if p_cover.returncode != 0 or not cover_clip.is_file():
+            raise RuntimeError('封面首帧视频生成失败：' + out.decode(errors='replace')[-500:])
+        # Use absolute POSIX paths and escape single quotes for ffmpeg concat syntax.
+        def _concat_path(p):
+            return str(p.resolve()).replace("'", "'\\''")
+        concat_file.write_text("file '%s'\nfile '%s'\n" % (_concat_path(cover_clip), _concat_path(video_path)), encoding='utf-8')
+        p_join = await asyncio.create_subprocess_exec(
+            ffmpeg_bin, '-hide_banner', '-y', '-f', 'concat', '-safe', '0', '-i', str(concat_file),
+            '-c:v', 'libx264', '-crf', '18', '-preset', 'medium', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k', '-movflags', '+faststart', str(output_path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await p_join.communicate()
+        if p_join.returncode != 0 or not output_path.is_file():
+            raise RuntimeError('封面首帧合并失败：' + out.decode(errors='replace')[-500:])
+        return output_path
+    finally:
+        cover_clip.unlink(missing_ok=True)
+        concat_file.unlink(missing_ok=True)
+
+
 def build_jianying_bundle(
     project_dir: Path,
     project_meta: Dict[str, Any],
@@ -433,6 +488,8 @@ def build_jianying_bundle(
     ]
     for b in hybrid_info["blocks"]:
         kind = '真人口播' if b['mode'] == 'talking' else ('代码动效（已配音及校时）' if b.get('dubbed_path') else '代码动效（原始音轨）')
+        if b.get('silent'):
+            kind = '代码动效（无口播）'
         guide_lines.append(
             f"  {b['output_filename']}  |  {kind}  |  约 {b['duration_sec']}s（原分镜 {b['start_label']}–{b['end_label']}，共 {b['frame_count']} 帧）"
         )
@@ -462,9 +519,10 @@ def build_jianying_bundle(
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(guide_txt, arcname=guide_txt.name)
-        for mp4 in sorted(hdir.glob("*.mp4"), key=lambda x: x.name):
-            alternate = next((b.get('dubbed_path') for b in hybrid_info['blocks'] if b['output_filename']==mp4.name), None)
-            zf.write(alternate or mp4, arcname=mp4.name)
+        for block in hybrid_info['blocks']:
+            mp4 = hdir / block['output_filename']
+            if mp4.is_file():
+                zf.write(block.get('dubbed_path') or mp4, arcname=mp4.name)
         if selected_cover_path and selected_cover_path.exists():
             zf.write(selected_cover_path, arcname=f"99_主封面_{selected_cover_path.name}")
 

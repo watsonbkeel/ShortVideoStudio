@@ -4,6 +4,7 @@ createApp({
   data() {
     return {
       authenticated: false,
+      account: '',
       loginPassword: '',
       loginError: '',
       loginLoading: false,
@@ -17,8 +18,9 @@ createApp({
         { key: 'anchor', num: '②', label: '首帧锚点' },
         { key: 'storyboard', num: '③', label: '分镜图审核' },
         { key: 'videos', num: '④', label: '视频分段试看' },
-        { key: 'final', num: '⑤', label: '成片与 COS 归档' },
-        { key: 'publish', num: '⑥', label: '封面与三平台发布' },
+        { key: 'publish', num: '⑤', label: '封面首帧' },
+        { key: 'final', num: '⑥', label: '成片与 COS 归档' },
+        { key: 'copy', num: '⑦', label: '三平台发布文案' },
       ],
       platformDefs: [
         { key: 'xiaohongshu', icon: '📕', label: '小红书号', activeClass: 'bg-rose-600 text-white border-rose-600 shadow-sm' },
@@ -77,6 +79,7 @@ createApp({
       loadingCosBuckets: false,
       cosBuckets: [],
       liveVideoModels: [],
+      newVideoModel: { id: '', billing: '按次计费', default_resolution: '720p', max_duration: 30, recommended_for: '' },
       weiyunStatus: { status: 'unknown', message: '尚未检测', has_qr: false, qr_url: null },
       weiyunQrLoading: false,
       weiyunPollTimer: null,
@@ -122,6 +125,8 @@ createApp({
       selectedSegmentPaths: [],
       segmentFeedbacks: {},
       segmentModelOverrides: {},
+      selectedVideoModel: '',
+      selectedTalkingModel: '',
       selectedFinalPath: null,
       logs: [],
       sse: null,
@@ -173,10 +178,15 @@ createApp({
   },
 
   async mounted() {
+    window.addEventListener('storage', e => {
+      if (e.key === 'svs-auth-change') this.resetSession();
+    });
+    window.addEventListener('pageshow', e => { if (e.persisted) this.resetSession(); });
     const st = await this.api('/api/auth/status');
-    if (st && st.authenticated) {
-      this.authenticated = true;
+    if (st?.authenticated) {
+      this.account = st.account;
       await this.bootstrap();
+      this.authenticated = true;
     }
   },
 
@@ -188,16 +198,13 @@ createApp({
     },
 
     async api(url, opts = {}) {
-      const res = await fetch(url, {
-        credentials: 'same-origin',
-        headers: opts.body && !(opts.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {},
-        ...opts,
-      });
-      if (res.status === 401 && !url.includes('/api/auth/')) {
-        this.authenticated = false;
-        this.showNewDrawer = false;
-        this.notify('登录已过期，请重新输入密码', 'error');
-        return null;
+      const headers = new Headers(opts.headers);
+      if (opts.body && !(opts.body instanceof FormData)) headers.set('Content-Type', 'application/json');
+      if (this.account) headers.set('X-Studio-Account', this.account);
+      const res = await fetch(url, { credentials: 'same-origin', ...opts, headers });
+      if (res.status === 401 && this.account) {
+        this.resetSession();
+        throw new Error('登录状态已改变，请重新登录');
       }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -216,10 +223,12 @@ createApp({
       this.loginError = '';
       this.loginLoading = true;
       try {
-        await this.api('/api/auth/login', { method: 'POST', body: JSON.stringify({ password: this.loginPassword }) });
-        this.authenticated = true;
+        const result = await this.api('/api/auth/login', { method: 'POST', body: JSON.stringify({ password: this.loginPassword }) });
+        this.account = result.account;
         this.loginPassword = '';
+        this.broadcastAuthChange();
         await this.bootstrap();
+        this.authenticated = true;
       } catch (e) {
         this.loginError = e.message;
       } finally {
@@ -227,15 +236,40 @@ createApp({
       }
     },
 
-    async logout() {
-      await this.api('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    broadcastAuthChange() {
+      try { localStorage.setItem('svs-auth-change', String(Date.now())); } catch (_) {}
+    },
+
+    resetSession() {
       this.closeSse();
+      this.stopElapsedTimer();
+      clearInterval(this.weiyunPollTimer);
       this.authenticated = false;
+      this.showNewDrawer = false;
       this.currentProject = null;
+      this.projects = [];
+      window.location.replace(window.location.pathname);
+    },
+
+    async logout() {
+      try {
+        await this.api('/api/auth/logout', { method: 'POST' });
+        this.broadcastAuthChange();
+        this.resetSession();
+      } catch (_) { this.notify('退出失败，请检查网络后重试', 'error'); }
     },
 
     async bootstrap() {
       await Promise.all([this.loadSettings(), this.loadAssets(), this.loadProjects()]);
+      if (this.account !== 'owner') this.steps.find(s => s.key === 'final').label = '成片与下载';
+      const query = new URLSearchParams(window.location.search);
+      const id = query.get('project');
+      if (id && this.projects.some(p => p.id === id)) {
+        await this.openProject(id);
+        const tab = query.get('tab');
+        if (this.steps.some(s => s.key === tab)) this.activeTab = tab;
+        else if (!this.currentProject?.videos?.finals?.length && this.currentProject?.hybrid?.clips?.length) this.activeTab = 'videos';
+      }
     },
 
     async loadSettings() {
@@ -264,6 +298,7 @@ createApp({
         sec_model: s.default_video_strategy?.sec_model || 'seedance-2.5-sec-a',
         video_base_url: s.video_provider?.base_url || '',
         video_api_key: '',
+        video_models: s.video_provider?.models || {},
         cos_secret_id: cos.secret_id || '',
         cos_secret_key: '',
         cos_region: cos.region || 'ap-guangzhou',
@@ -314,6 +349,8 @@ createApp({
       const defAv = this.assets.avatars.find(x => x.is_default) || this.assets.avatars[0];
       const defOut = this.assets.outfits.find(x => x.is_default) || this.assets.outfits[0];
       const defVo = this.assets.voices.find(x => x.is_default) || this.assets.voices[0];
+      this.selectedVideoModel = '';
+      this.selectedTalkingModel = '';
       this.newForm = {
         title: '',
         script: '',
@@ -342,13 +379,15 @@ createApp({
               mode: 'cost_optimal_30s',
               job_model: this.settingsForm.job_model,
               sec_model: this.settingsForm.sec_model,
+              video_model: this.selectedVideoModel || '',
+              talking_model: this.selectedTalkingModel || '',
             },
             auto_start_plan: true,
           }),
         });
         if (!created || !created.id) return;
         this.showNewDrawer = false;
-        this.notify('项目已创建，Antigravity (Neon High) 正在生成分镜方案！');
+        this.notify(created.job?.status === 'running' ? '项目已创建，正在生成分镜方案' : '项目已创建');
         await this.loadProjects();
         await this.openProject(created.id);
       } catch (e) {
@@ -437,6 +476,8 @@ createApp({
       this.storyboardGridMode = d.storyboard_grid_mode || 'grid_4in1';
       this.selectedPlanOption = d.selected_plan_option || '';
       this.selectedPlanTitle = d.selected_plan_title || '';
+      this.selectedVideoModel = d.video_strategy?.video_model || '';
+      this.selectedTalkingModel = d.video_strategy?.talking_model || '';
       if (!this.selectedPlanOption && d.plan_options && d.plan_options.length > 0) {
         const matched = d.plan_options.find(o => o.video_mode === this.planChoiceMode) || d.plan_options[0];
         if (matched) {
@@ -545,6 +586,8 @@ createApp({
             video_mode: this.planChoiceMode,
             selected_plan_option: this.selectedPlanOption,
             selected_plan_title: this.selectedPlanTitle,
+            video_model: this.selectedVideoModel || '',
+            talking_model: this.selectedTalkingModel || '',
           }),
         });
         this.currentProject.video_mode = this.planChoiceMode;
@@ -779,6 +822,52 @@ createApp({
       } catch (e) { this.notify(e.message, 'error'); }
     },
 
+    async deleteSelectedFrame() {
+      if (!this.selectedFrame) return;
+      const fr = this.selectedFrame;
+      if (!window.confirm(`确定删除第 ${String(fr.index).padStart(2, '0')} 帧（${fr.filename}）吗？删除后可点击“补全/批量生图”重新生成。`)) return;
+      try {
+        await this.api(`/api/projects/${encodeURIComponent(this.currentProject.id)}/frames/${encodeURIComponent(fr.filename)}`, { method: 'DELETE' });
+        this.selectedFrame = null;
+        await this.refreshCurrentProject();
+        this.notify(`已删除 ${fr.filename}，可重新生成该帧`);
+      } catch (e) { this.notify(e.message, 'error'); }
+    },
+
+    async replaceSelectedFrame(sourceFilename) {
+      if (!this.selectedFrame || !sourceFilename) return;
+      const target = this.selectedFrame;
+      if (sourceFilename === target.filename) return;
+      try {
+        await this.api(`/api/projects/${encodeURIComponent(this.currentProject.id)}/frames/${encodeURIComponent(target.filename)}/replace`, {
+          method: 'POST', body: JSON.stringify({ source_filename: sourceFilename }),
+        });
+        await this.refreshCurrentProject();
+        this.selectedFrame = this.currentProject.frames.find(f => f.filename === target.filename) || null;
+        this.notify(`已用第 ${sourceFilename.split('_')[0]} 帧替代第 ${String(target.index).padStart(2, '0')} 帧`);
+      } catch (e) { this.notify(e.message, 'error'); }
+    },
+
+    async uploadSelectedFrame(event) {
+      if (!this.selectedFrame || !event.target.files?.length) return;
+      const fr = this.selectedFrame;
+      const file = event.target.files[0];
+      const form = new FormData();
+      form.append('file', file);
+      try {
+        await this.api(`/api/projects/${encodeURIComponent(this.currentProject.id)}/frames/${encodeURIComponent(fr.filename)}/upload`, {
+          method: 'POST', body: form,
+        });
+        this.notify(`已上传并替代 ${fr.filename}`);
+        event.target.value = '';
+        await this.refreshCurrentProject();
+        this.selectedFrame = this.currentProject.frames.find(f => f.filename === fr.filename) || null;
+      } catch (e) {
+        event.target.value = '';
+        this.notify(e.message, 'error');
+      }
+    },
+
     async confirmStoryboardAndGenVideos() {
       this.activeTab = 'videos';
       if (this.planChoiceMode === 'full_ai') {
@@ -792,8 +881,12 @@ createApp({
 
     async triggerVideos() {
       try {
-        await this.api(`/api/projects/${encodeURIComponent(this.currentProject.id)}/actions/videos`, { method: 'POST' });
-        this.notify('已启动最低成本并发视频生成！');
+        await this.savePlanChoice(true);
+        await this.api(`/api/projects/${encodeURIComponent(this.currentProject.id)}/actions/videos`, {
+          method: 'POST',
+          body: JSON.stringify({ model: this.selectedVideoModel || null }),
+        });
+        this.notify(`已启动视频分段生成${this.selectedVideoModel ? `（模型：${this.selectedVideoModel}）` : ''}！`);
         await this.refreshCurrentProject();
       } catch (e) { this.notify(e.message, 'error'); }
     },
@@ -817,6 +910,11 @@ createApp({
     },
 
     async mergeSelectedSegments() {
+      if (!this.publishForm.selected_cover) {
+        this.activeTab = 'publish';
+        this.notify('合并前请先生成封面，并点击「设为视频首帧」', 'error');
+        return;
+      }
       this.activeTab = 'final';
       try {
         await this.api(`/api/projects/${encodeURIComponent(this.currentProject.id)}/actions/merge`, {
@@ -943,6 +1041,11 @@ createApp({
     },
 
     async mergeHybridClips() {
+      if (!this.publishForm.selected_cover) {
+        this.activeTab = 'publish';
+        this.notify('合并前请先生成封面，并点击「设为视频首帧」', 'error');
+        return;
+      }
       const { blocks, clips: available } = this.currentProject.hybrid;
       const clips = blocks.map(b => available.find(c => c.filename === b.output_filename));
       const missing = blocks.filter((b, i) => !clips[i]);
@@ -1011,6 +1114,11 @@ createApp({
     async selectMainCover(relPath) {
       this.publishForm.selected_cover = relPath;
       await this.savePublishData('已设为主发布封面');
+    },
+
+    async selectVideoCover(relPath) {
+      this.publishForm.selected_cover = relPath;
+      await this.savePublishData('已设为视频首帧封面；之后合并成片会自动纳入开头');
     },
 
     openCoverRefine(cov) {
@@ -1167,9 +1275,10 @@ createApp({
               base_url: this.settingsForm.image_base_url,
               api_key: this.settingsForm.image_api_key || undefined,
             },
-            video_provider: {
+                video_provider: {
               base_url: this.settingsForm.video_base_url,
               api_key: this.settingsForm.video_api_key || undefined,
+              models: this.settingsForm.video_models,
             },
           }),
         });
@@ -1270,6 +1379,31 @@ createApp({
       } catch (e) { this.notify(e.message, 'error'); }
     },
 
+    async saveVideoModelConfig() {
+      const id = (this.newVideoModel.id || '').trim();
+      if (!id) return this.notify('请填写模型 ID', 'error');
+      try {
+        const config = { ...this.newVideoModel };
+        delete config.id;
+        const res = await this.api(`/api/settings/video-models/${encodeURIComponent(id)}`, {
+          method: 'PUT', body: JSON.stringify({ model_id: id, config }),
+        });
+        this.settingsForm.video_models = { ...(this.settingsForm.video_models || {}), [id]: res.config };
+        this.newVideoModel = { id: '', billing: '按次计费', default_resolution: '720p', max_duration: 30, recommended_for: '' };
+        await this.loadSettings();
+        this.notify(`已保存视频模型配置：${id}`);
+      } catch (e) { this.notify(e.message, 'error'); }
+    },
+
+    async deleteVideoModelConfig(id) {
+      if (!confirm(`确认删除视频模型配置「${id}」吗？`)) return;
+      try {
+        await this.api(`/api/settings/video-models/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        await this.loadSettings();
+        this.notify(`已删除模型配置：${id}`);
+      } catch (e) { this.notify(e.message, 'error'); }
+    },
+
     async checkWeiyunStatus() {
       try {
         this.weiyunStatus = await this.api('/api/weiyun/check', { method: 'POST' });
@@ -1304,7 +1438,8 @@ createApp({
       try {
         await this.api('/api/auth/password', { method: 'POST', body: JSON.stringify(this.pwdForm) });
         this.pwdForm = { old_password: '', new_password: '' };
-        this.notify('公网登录密码已更新！');
+        this.broadcastAuthChange();
+        this.notify('当前账号的登录密码已更新');
       } catch (e) { this.notify(e.message, 'error'); }
     },
 

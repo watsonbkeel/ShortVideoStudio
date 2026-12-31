@@ -121,8 +121,10 @@ class StudioConfigManager:
     @staticmethod
     def _write_json(path: Path, data: Dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = path.with_suffix('.' + secrets.token_hex(8) + '.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
         tmp.replace(path)
 
     def load(self) -> Dict[str, Any]:
@@ -132,8 +134,31 @@ class StudioConfigManager:
         self._write_json(self.config_path, data)
         return data
 
-    def verify_password(self, password: str) -> bool:
-        cfg = self.load()
+    @property
+    def member_path(self) -> Path:
+        return self.studio_dir / "member_credentials.json"
+
+    def accounts(self):
+        yield "owner", self.load()
+        if self.member_path.is_file():
+            yield "member", self._read_json(self.member_path)
+
+    def provision_member(self, password: str) -> None:
+        if len(password.strip()) < 4 or self.verify_password(password):
+            raise ValueError("请为新账号指定独立密码")
+        # Exclusive creation: a redeploy must never reset a changed password.
+        fd = os.open(self.member_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(self._credentials(password), f)
+
+    @staticmethod
+    def _credentials(password: str) -> Dict[str, str]:
+        salt = secrets.token_hex(16)
+        return {"password_salt": salt, "password_hash": hash_password(password, salt),
+                "session_secret": secrets.token_hex(32)}
+
+    @staticmethod
+    def matches(password: str, cfg: Dict[str, Any]) -> bool:
         expected = cfg.get("password_hash", "")
         salt = cfg.get("password_salt", "")
         if not expected or not salt:
@@ -141,13 +166,22 @@ class StudioConfigManager:
         actual = hash_password(password, salt)
         return secrets.compare_digest(actual, expected)
 
-    def update_password(self, new_password: str) -> None:
-        cfg = self.load()
-        salt = secrets.token_hex(16)
-        cfg["password_salt"] = salt
-        cfg["password_hash"] = hash_password(new_password, salt)
-        cfg["session_secret"] = secrets.token_hex(32)
-        self.save(cfg)
+    def verify_password(self, password: str) -> bool:
+        return self.matches(password, self.load())
+
+    def authenticate(self, password: str):
+        matches = [(name, cfg["session_secret"]) for name, cfg in self.accounts()
+                   if self.matches(password, cfg)]
+        return matches[0] if len(matches) == 1 else (None, None)
+
+    def update_password(self, new_password: str, account: str = "owner") -> str:
+        accounts = dict(self.accounts())
+        if any(self.matches(new_password, cfg) for name, cfg in accounts.items() if name != account):
+            raise ValueError("该密码不可用，请换一个密码。")
+        cfg = accounts[account]
+        cfg.update(self._credentials(new_password))
+        self._write_json(self.config_path if account == "owner" else self.member_path, cfg)
+        return cfg["session_secret"]
 
     def load_skill_config(self) -> Dict[str, Any]:
         if not self.skill_config_path.exists():
@@ -161,6 +195,7 @@ class StudioConfigManager:
     def get_public_settings(self) -> Dict[str, Any]:
         cfg = self.load()
         sc = self.load_skill_config()
+        sc.setdefault("video_provider", {}).setdefault("models", {})
         img = dict(sc.get("image_provider", {}))
         img["api_key_masked"] = mask_secret(img.get("api_key", ""))
         img.pop("api_key", None)
@@ -185,13 +220,19 @@ class StudioConfigManager:
         )
         cos_c.pop("secret_key", None)
 
+        video_strategy = {
+            "mode": "cost_optimal_30s",
+            "job_model": "seedance-2.5-job-w",
+            "sec_model": "seedance-2.5-sec-a",
+            **(cfg.get("default_video_strategy") or {}),
+        }
         return {
             "workspace_root": cfg.get("workspace_root", str(self.workspace_root)),
             "skill_dir": cfg.get("skill_dir", str(DEFAULT_SKILL_DIR)),
             "port": cfg.get("port", 8765),
             "tailscale_ip": get_tailscale_ip(),
             "default_agent_model": cfg.get("default_agent_model", "gemini-4-neon-high"),
-            "default_video_strategy": cfg.get("default_video_strategy", {}),
+            "default_video_strategy": video_strategy,
             "weiyun": cfg.get("weiyun", {}),
             "cos": cos_c,
             "llm_orchestrator": orch,

@@ -13,15 +13,21 @@ VALID_CATEGORIES = ("avatars", "outfits", "voices", "evidence", "cover_refs")
 
 
 class AssetManager:
-    def __init__(self, studio_dir: Path, workspace_root: Path):
+    def __init__(self, studio_dir: Path, workspace_root: Path, *, personal_seeds: bool = True):
         self.studio_dir = studio_dir
         self.workspace_root = workspace_root
         self.assets_dir = studio_dir / "assets"
         for cat in VALID_CATEGORIES:
             (self.assets_dir / cat).mkdir(parents=True, exist_ok=True)
         self.catalog_path = self.assets_dir / "catalog.json"
-        self._ensure_seeded()
-        self._ensure_default_cover_ref()
+        if personal_seeds:
+            self._ensure_seeded()
+            self._ensure_default_cover_ref()
+        elif not self.catalog_path.exists():
+            data = self._read()
+            data["outfits"] = [{"id": "outfit_keep", "name": "保持原头像服装", "mode": "text",
+                                "description": "保持所选头像原有的服装", "is_default": True}]
+            self._write(data)
 
     def _ensure_default_cover_ref(self) -> None:
         """Ensure the built-in default cover style reference exists in catalog even for existing studios."""
@@ -233,6 +239,9 @@ class AssetManager:
         if category not in VALID_CATEGORIES:
             raise ValueError(f"Invalid category: {category}")
         ext = Path(orig_filename).suffix.lower() or ".png"
+        if ext not in ({'.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg', '.webm', '.aiff'} if category == 'voices'
+                       else {'.png', '.jpg', '.jpeg', '.webp', '.heic', '.heif', '.avif', '.gif', '.bmp'}):
+            raise ValueError('请上传支持的图片或音频文件')
         aid = f"{category[:-1]}_{secrets.token_hex(4)}"
         fname = f"{aid}{ext}"
         dst = self.assets_dir / category / fname
@@ -314,6 +323,6 @@ class AssetManager:
         if category not in VALID_CATEGORIES or "/" in filename or ".." in filename:
             raise FileNotFoundError("Invalid asset path")
         p = (self.assets_dir / category / filename).resolve()
-        if not p.exists():
+        if p.parent != self.assets_dir / category or not p.is_file():
             raise FileNotFoundError("Asset not found")
         return p

@@ -13,6 +13,7 @@ from .config import StudioConfigManager
 from .custom_llm_agent import CustomLLMAgent
 from .motion_engine import (
     build_jianying_bundle,
+    prepend_cover_frame,
     render_motion_block_720p,
     split_packed_talking_video,
 )
@@ -51,6 +52,7 @@ class AgentRunner:
         self.cfg_mgr = cfg_mgr
         self.asset_mgr = asset_mgr
         self.project_mgr = project_mgr
+        self.restricted = project_mgr.workspace_root != cfg_mgr.workspace_root
         self.active_jobs: Dict[str, JobState] = {}
         self.subscribers: Dict[str, List[asyncio.Queue]] = {}
 
@@ -283,6 +285,10 @@ class AgentRunner:
         pdir = self.project_mgr._project_dir(project_id)
         orch = {**self.cfg_mgr._default_llm_orchestrator(), **(cfg.get("llm_orchestrator") or {})}
 
+        if self.restricted:
+            prompt = prompt.replace('及其 `config.json`', '（不读取凭据文件）')
+            prompt = (f'仅处理当前项目 {pdir} 及本账号素材 {self.asset_mgr.assets_dir}。'
+                      '不复用其他项目、默认讲师或外部个人素材。未上传头像或声音时，不代用。\n' + prompt)
         prompt += (
             f"\n\n{CONTENT_RULE}\n"
             "本项目不采用外部技能中的默认互动结尾。生成前逐帧检查，包括四宫格各格、屏幕小字与底部提示条，"
@@ -296,6 +302,7 @@ class AgentRunner:
                 project_dir=pdir,
                 log_cb=lambda lvl, msg: self.emit(project_id, lvl, msg),
                 job_obj=job,
+                restricted=self.restricted,
             )
             await agent.run(prompt)
 
@@ -306,7 +313,7 @@ class AgentRunner:
         agy_bin = cfg.get("agy_bin", "/Users/watson/.local/bin/agy")
         model = meta.get("agent_model") or cfg.get("default_agent_model", "gemini-4-neon-high")
         agy_effort = (orch.get("agy_effort") or "auto").strip().lower()
-        conv_id = None if force_new_session else meta.get("conversation_id")
+        conv_id = None if force_new_session or self.restricted else meta.get("conversation_id")
 
         cmd = [
             agy_bin,
@@ -316,13 +323,13 @@ class AgentRunner:
             model,
             "--mode",
             "auto",
-            "--dangerously-skip-permissions",
+            *(['--sandbox', '--no-server'] if self.restricted else ['--dangerously-skip-permissions']),
             "--output-format",
             "stream-json",
             "--add-dir",
             str(pdir),
             "--add-dir",
-            str(self.cfg_mgr.studio_dir / "assets"),
+            str(self.asset_mgr.assets_dir),
         ]
         if agy_effort and agy_effort != "auto":
             cmd.extend(["--effort", agy_effort])
@@ -489,7 +496,7 @@ class AgentRunner:
             f"- 项目名称：{meta.get('title')}",
             f"- 项目独立文件夹：{pdir}",
             f"- 技能规范：必须先阅读并严格执行 `/Users/watson/.gemini/config/skills/short-video-production/SKILL.md` 及其 `config.json`",
-            f"- 讲师头像参考图：{avatar['abs_path'] if avatar and avatar.get('abs_path') else '未指定（使用默认讲师）'}",
+            f"- 讲师头像参考图：{avatar['abs_path'] if avatar and avatar.get('abs_path') else ('未指定，不使用默认讲师' if self.restricted else '未指定（使用默认讲师）')}",
         ]
         if outfit:
             if outfit.get("mode") == "image" and outfit.get("abs_path"):
@@ -508,7 +515,8 @@ class AgentRunner:
         lines.extend([
             f"- 指定生图模型：{meta.get('image_model', 'gpt-image-2.6-sunburst')}",
             f"- 用户当前选定的视频出片模式：{vmode_cn}" + (f"（已选方案：{plan_title}）" if plan_title else ""),
-            f"- 视频最低成本分段策略：确保每句完整前提下尽量贴近 30s 满额走按次模型 `{vs.get('job_model', 'seedance-2.5-job-w')}`，仅尾段剩余秒数走按秒模型 `{vs.get('sec_model', 'seedance-2.5-sec-a')}`（分辨率 720p，每段参考图 ≤ 10 张，默认并发提交）",
+            f"- 视频模型选择：{vs.get('video_model') or '按分段策略自动选择'}；真人口播打包模型：{vs.get('talking_model') or '按时长自动选择'}",
+            f"- 视频最低成本分段策略：确保每句完整前提下尽量贴近 30s 满额走按次模型 `{vs.get('job_model', 'seedance-2.5-job-w')}`，仅尾段剩余秒数走按秒模型 `{vs.get('sec_model', 'seedance-2.5-sec-a')}`（实际生成必须遵守所选模型的能力限制）",
             "- 铁律合规：讲师露脸占比约 22%~25%；严禁反装笔记本屏幕；严禁未成年/老人正脸；官方 PDF 学生姓名全打码；结尾展示实际作品或总结方法，不设置互动任务。",
         ])
         if meta.get("extra_requirements"):
@@ -701,7 +709,9 @@ class AgentRunner:
             ref_ov = (it.get("ref_override") or "").strip() or None
             if not fn or not fb:
                 continue
-            target = fdir / fn
+            target = self.project_mgr._frame_path(project_id, fn)
+            if ref_ov:
+                self.project_mgr._frame_path(project_id, ref_ov)
             if not target.exists():
                 raise FileNotFoundError(f"分镜图不存在：{fn}")
             clean_items.append({"filename": fn, "feedback": fb, "ref_override": ref_ov})
@@ -807,7 +817,9 @@ class AgentRunner:
         use_agent: bool = False,
     ) -> Dict[str, Any]:
         pdir = self.project_mgr._project_dir(project_id)
-        target = pdir / "分镜预览图_每2秒" / filename
+        target = self.project_mgr._frame_path(project_id, filename)
+        if ref_override:
+            self.project_mgr._frame_path(project_id, ref_override)
         if not target.exists():
             raise FileNotFoundError(f"Frame not found: {filename}")
         self.project_mgr.backup_frame(project_id, filename)
@@ -863,10 +875,17 @@ class AgentRunner:
         return self._start_bg(project_id, f"单帧精修 {filename}", _direct_redraw)
 
     # ---------- Step 4: Generate video segments ----------
-    def trigger_videos(self, project_id: str) -> Dict[str, Any]:
+    def trigger_videos(self, project_id: str, model: Optional[str] = None) -> Dict[str, Any]:
         ctx = self._context_block(project_id)
         meta = self.project_mgr.load_meta(project_id)
         pdir = self.project_mgr._project_dir(project_id)
+        if model and model.strip():
+            strategy = dict(meta.get("video_strategy") or {})
+            strategy["video_model"] = model.strip()
+            meta["video_strategy"] = strategy
+            self.project_mgr.save_meta(project_id, meta)
+            ctx = self._context_block(project_id)
+        selected_model = (meta.get("video_strategy") or {}).get("video_model") or "按分段策略自动选择"
         chosen_plan = meta.get("selected_plan_title") or ""
         plan_rule = (
             f"0. **严格按用户在网页端选定的执行方案执行**：`{chosen_plan}`；\n"
@@ -878,7 +897,7 @@ class AgentRunner:
             f"请严格按以下规范执行：\n"
             f"{plan_rule}"
             f"1. 确保所有选用的分镜图均为纯 RGB24 PNG（无透明通道）；\n"
-            f"2. 在整句/整段结束处拆分，尽量贴近 30 秒满额走 `seedance-2.5-job-w`（¥6/次），若最后有剩余短段则走 `seedance-2.5-sec-a`（¥0.32/秒），每段精选 ≤ 9 张关键图 + 1 个 5 秒干声音频参考（总媒体数 ≤ 10）；\n"
+            f"2. 在整句/整段结束处拆分，视频模型选择为 `{selected_model}`。如果不是“按分段策略自动选择”，所有全片 AI 分段统一使用该模型；如果是自动选择，则尽量贴近 30 秒满额走 `{(meta.get('video_strategy') or {}).get('job_model', 'seedance-2.5-job-w')}`，尾段剩余秒数走 `{(meta.get('video_strategy') or {}).get('sec_model', 'seedance-2.5-sec-a')}`。执行前必须读取 config.json 中该模型的时长、分辨率、参考图数量和媒体数限制，按模型约束构建 video_plan.json；\n"
             f"3. 编写 `{pdir}/video_plan.json`：视觉与运镜指令用纯英文，仅中文口播台词放在引号内，禁止朗读英文或画面标签，明确说明 Audio 1 仅做静音音色参考绝不串词，数字如 2035 写作汉字二零三五；\n"
             f"4. 调用 `gen_video.py run --parallel` 并发提交生成全部视频分段到 `{pdir}/成片_Seedance2.5/`；\n"
             f"5. 每段下载后自动用 ffmpeg 抽音频并听审检查发音、串词、完整性，以及抽关键帧目检；将每段质检结论写入 `project.json` 的 `segment_notes` 字段。\n"
@@ -896,13 +915,17 @@ class AgentRunner:
         patch_mode: str = "full",
     ) -> Dict[str, Any]:
         pdir = self.project_mgr._project_dir(project_id)
+        meta = self.project_mgr.load_meta(project_id)
         ctx = self._context_block(project_id)
         mode_hint = (
             "用户希望【省钱局部补修】（例如仅用 seedance-2.5-sec-a 补出开头/结尾有问题的 5-8 秒并在关键帧硬切处与原段无问题部分无缝拼接，节省整段重跑费）"
             if patch_mode == "patch"
             else "用户希望【重跑本段】"
         )
-        model_hint = f"指定模型：`{model_override}`。" if model_override else ""
+        strategy = meta.get("video_strategy") or {}
+        default_model = strategy.get("video_model") or ""
+        effective_model = model_override or default_model
+        model_hint = f"指定模型：`{effective_model}`。" if effective_model else ""
         prompt = (
             f"用户在网页端试看视频分段 `{segment_name}` 后提出修改意见：{feedback}\n"
             f"{mode_hint} {model_hint}\n"
@@ -961,6 +984,18 @@ class AgentRunner:
             final_out = out_dir / f"完整成片_{mode_tag}_{ts_tag}.mp4"
             if final_out.exists():
                 final_out = out_dir / f"完整成片_{mode_tag}_{time.strftime('%m%d_%H%M%S')}.mp4"
+            # The selected cover is a video opening frame, not only a publishing image.
+            # It is resolved before merge and prepended after the normal timeline passes.
+            meta = self.project_mgr.load_meta(project_id)
+            selected_cover = (meta.get('publish') or {}).get('selected_cover') or ''
+            cover_path = None
+            if selected_cover:
+                try:
+                    cover_path = self.project_mgr.resolve_project_file(project_id, selected_cover)
+                except Exception:
+                    cover_path = None
+            if not cover_path or not cover_path.is_file():
+                raise ValueError('合并前必须先生成并选定主封面：请到「封面与发布」生成封面并点击「设为视频首帧」。')
 
             norm_files: List[Path] = []
             total_steps = len(inputs) + 1
@@ -1022,6 +1057,12 @@ class AgentRunner:
             if job.status == 'cancelled' or final_out.exists():
                 raise RuntimeError('任务已取消或目标文件已存在，未覆盖原片')
             joined.rename(final_out)
+            # Prefix the selected cover as a two-second silent opening card. Keep the
+            # pre-cover merge artifact out of the final list and retain the source cover.
+            with_cover = final_out.with_name(final_out.stem + '_含封面首帧.mp4')
+            await prepend_cover_frame(ffmpeg, cover_path, final_out, with_cover, duration=2.0)
+            final_out.unlink(missing_ok=True)
+            with_cover.rename(final_out)
             shutil.rmtree(norm_dir, ignore_errors=True)
             size_mb = round(final_out.stat().st_size / (1024 * 1024), 2)
             self.update_progress(project_id, job, total_steps, total_steps, label=f"本地完整成片已生成 ({size_mb} MB)", refresh=True)
@@ -1176,6 +1217,8 @@ class AgentRunner:
 
             # Step A: Render ALL non-talking motion blocks locally in crisp 720x1280 @ 24fps (¥0.00!)
             motion_blocks = [b for b in blocks if b["mode"] == "motion"]
+            from .hybrid_voice import require_lines
+            require_lines(motion_blocks)
             self.emit(
                 project_id,
                 "INFO",
@@ -1193,7 +1236,7 @@ class AgentRunner:
                     ffmpeg_bin=ffmpeg,
                     frame_paths=frame_paths,
                     output_mp4=out_mp4,
-                    sec_per_frame=sec_per_frame,
+                    sec_per_frame=(b['duration_sec'] / b['frame_count'] if b.get('duration_locked') else sec_per_frame),
                     motion_style=motion_style,
                     log_cb=lambda m: self.emit(project_id, "LOG", m),
                 )
@@ -1208,7 +1251,7 @@ class AgentRunner:
             talking_blocks = [b for b in blocks if b["mode"] == "talking"]
             if not motion_only and talking_blocks:
                 packed_sec = hybrid["packed_talking_sec"]
-                rec_model = hybrid["recommended_model"]
+                rec_model = (detail.get("video_strategy") or {}).get("talking_model") or hybrid["recommended_model"]
                 est_cost = hybrid["estimated_ai_cost"]
                 packed_out = hdir / f"00_口播合集原片_{packed_sec}s.mp4"
                 ctx = self._context_block(project_id)
